@@ -465,6 +465,7 @@ impl Index {
         if requested.as_os_str().is_empty() {
             return Ok(Vec::new());
         }
+        let original = PathBuf::from(display_path(requested));
         let scope = normalize(requested);
         let requested = PathBuf::from(&scope);
         if !valid_scope(&requested)
@@ -478,7 +479,11 @@ impl Index {
             .iter()
             .find(|root| requested.starts_with(Path::new(root)))
         {
-            return Ok(vec![(root.clone(), requested)]);
+            let relative: PathBuf = original
+                .components()
+                .skip(Path::new(root).components().count())
+                .collect();
+            return Ok(vec![(root.clone(), Path::new(root).join(relative))]);
         }
         let covered: Vec<_> = roots
             .into_iter()
@@ -593,10 +598,12 @@ impl Index {
             if let Some((old_path, old_mtime, old_size)) = &prior
                 && *old_mtime == mtime
                 && *old_size == size
-                && old_path == &key
+                && (old_path == &key
+                    || (scope != Path::new(root)
+                        && Path::new(old_path).file_name() == path.file_name()))
             {
                 if kind != "Design" {
-                    paths.push((kind != "Media", size, old_path.clone()));
+                    paths.push((kind == "Media", size, old_path.clone()));
                 }
                 continue;
             }
@@ -636,7 +643,7 @@ impl Index {
                 params![key, name],
             )?;
             tx.commit()?;
-            paths.push((kind != "Media", size, key));
+            paths.push((kind == "Media", size, key));
         }
         if closed.load(Ordering::Relaxed) {
             bail!("Folder scan interrupted");
@@ -717,7 +724,7 @@ impl Index {
                     tx.execute("UPDATE files SET note='' WHERE path=?", [path])?;
                     tx.commit()?;
                 }
-                Err(_) => {
+                Err(_) if !closed.load(Ordering::Relaxed) => {
                     db.execute(
                         "UPDATE files SET note='Text extraction failed' WHERE path=?",
                         [path],
@@ -799,9 +806,18 @@ impl Index {
         if complete {
             return Ok(());
         }
-        content::photos(Path::new(path), ordinal, closed, |sample| {
-            self.save_sample(db, path, sample)
-        })?;
+        content::photos(
+            Path::new(path),
+            ordinal,
+            closed,
+            |ordinal, error| {
+                crate::append_log(
+                    &self.profile,
+                    &format!("Embedded image {ordinal} skipped: {error:#}"),
+                );
+            },
+            |sample| self.save_sample(db, path, sample),
+        )?;
         if !closed.load(Ordering::Relaxed) {
             db.execute(
                 "UPDATE media_progress SET completed=1 WHERE path=? AND kind='photo'",
@@ -1242,6 +1258,29 @@ fn add_hit(best: &mut HashMap<String, (f32, Match)>, score: f32, hit: Match) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_scan_keeps_existing_passages() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let nested = root.join("Bag Art");
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("Rabbit.txt"), "content")?;
+        let index = Index::open(tmp.path().join("profile"))?;
+        let key = index.add_folder(&root)?;
+        crate::process_job(&index, &key, &AtomicBool::new(false))?;
+        let db = index.connect()?;
+        db.execute("UPDATE passages SET body='kept' WHERE body='content'", [])?;
+        let (_, scope) = index.scopes(&nested)?.pop().unwrap();
+        assert_eq!(scope.file_name().unwrap(), "Bag Art");
+        crate::run_job(&index, &nested, &AtomicBool::new(false))?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM passages WHERE body='kept'", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn completion_cannot_erase_new_audit_or_add() -> Result<()> {

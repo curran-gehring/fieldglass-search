@@ -500,13 +500,23 @@ pub fn photos(
     path: &Path,
     after: Option<u64>,
     closed: &AtomicBool,
+    skipped: impl Fn(usize, anyhow::Error),
     mut emit: impl FnMut(Sample) -> Result<()>,
 ) -> Result<()> {
     let ext = extension(path);
     let start = after.map_or(0, |n| n.saturating_add(1)) as usize;
     let mut send = |i: usize, location: String, path: &Path| -> Result<()> {
         if i >= start && !closed.load(Ordering::Relaxed) {
-            let bytes = jpeg(closed, path, "", "0:v:0")?;
+            let bytes = match jpeg(closed, path, "", "0:v:0") {
+                Ok(bytes) => bytes,
+                Err(error) if matches!(ext.as_str(), "pdf" | "docx" | "pptx" | "xlsx") => {
+                    if !closed.load(Ordering::Relaxed) {
+                        skipped(i, error);
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             if !bytes.is_empty() {
                 emit(Sample {
                     kind: "photo",
@@ -596,8 +606,12 @@ pub fn photos(
             if category(&suffix) != Some("Image") {
                 continue;
             }
-            let Ok(raw) = read_member(&mut archive, &name, MAX_FILE) else {
-                continue;
+            let raw = match read_member(&mut archive, &name, MAX_FILE) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    skipped(i, e);
+                    continue;
+                }
             };
             let file = temp.path().join(format!("image.{suffix}"));
             fs::write(&file, raw)?;
@@ -632,7 +646,7 @@ fn chunks(target: &mut Vec<(String, String)>, content: &str, location: &str) {
     let mut line_start = 1;
     for (line, text) in content.lines().enumerate() {
         for word in text.split_whitespace() {
-            if !current.is_empty() && current.len() + word.len() > 900 {
+            if !current.is_empty() && current.len() + 1 + word.len() > 900 {
                 let label = if location.is_empty() {
                     format!("Line {line_start}")
                 } else {

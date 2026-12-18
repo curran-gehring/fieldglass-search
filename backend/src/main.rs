@@ -7,18 +7,22 @@ mod model;
 use anyhow::{Context, Result, bail};
 use index::{Index, Match, normalize, valid_scope};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub(crate) fn hidden(executable: impl AsRef<OsStr>) -> Command {
-    let command = Command::new(executable);
+    let mut command = Command::new(executable);
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     let command = {
         use std::os::windows::process::CommandExt;
@@ -42,13 +46,6 @@ struct Request {
 struct Response {
     matches: Vec<Match>,
     indexing: bool,
-}
-
-#[derive(Default)]
-struct Jobs {
-    pending: HashSet<String>,
-    finished: HashMap<String, Instant>,
-    active: Option<(String, Arc<AtomicBool>)>,
 }
 
 fn profile() -> Result<PathBuf> {
@@ -132,34 +129,6 @@ fn run_job(index: &Index, directory: &Path, cancelled: &AtomicBool) -> Result<()
         // Individual failures remain visible in status and the local log.
     }
     Ok(())
-}
-
-fn queue(directory: &Path, jobs: &Mutex<Jobs>, sender: Option<&mpsc::SyncSender<String>>) -> bool {
-    let Some(sender) = sender else { return false };
-    if directory.as_os_str().is_empty() || !valid_scope(directory) {
-        return false;
-    }
-    let scope = normalize(directory);
-    let mut jobs = jobs.lock().unwrap();
-    if jobs.pending.contains(&scope) || jobs.active.as_ref().is_some_and(|(path, _)| *path == scope)
-    {
-        return true;
-    }
-    if jobs
-        .finished
-        .get(&scope)
-        .is_some_and(|until| *until > Instant::now())
-    {
-        return false;
-    }
-    if sender.try_send(scope.clone()).is_err() {
-        return false;
-    }
-    if let Some((_, cancel)) = &jobs.active {
-        cancel.store(true, Ordering::Relaxed);
-    }
-    jobs.pending.insert(scope);
-    true
 }
 
 fn writer_lock(index: &Index) -> Result<File> {
@@ -291,67 +260,15 @@ fn serve(profile: PathBuf) -> Result<()> {
             let Some(owner) = monitor.upgrade() else {
                 break;
             };
-            if owner.due_roots().is_ok_and(|roots| !roots.is_empty()) {
+            if owner.due_roots().is_ok_and(|roots| !roots.is_empty())
+                || owner.next_requested_folder().is_ok_and(|p| p.is_some())
+            {
                 start_audit();
             }
             drop(owner);
             std::thread::sleep(Duration::from_secs(60));
         }
     });
-    let lock = writer_lock(&index)?;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let jobs = Arc::new(Mutex::new(Jobs::default()));
-    let (sender, receiver) = mpsc::sync_channel::<String>(6);
-    let job_thread = {
-        let index = Arc::clone(&index);
-        let jobs = Arc::clone(&jobs);
-        let cancelled = Arc::clone(&cancelled);
-        std::thread::spawn(move || {
-            let mut requested = None;
-            while !cancelled.load(Ordering::Relaxed) {
-                if requested.is_none() {
-                    match receiver.recv_timeout(Duration::from_millis(500)) {
-                        Ok(scope) => requested = Some(scope),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                }
-                if lock.try_lock().is_err() {
-                    std::thread::sleep(Duration::from_millis(300));
-                    continue;
-                }
-                let Some(scope) = requested
-                    .take()
-                    .or_else(|| index.next_requested_folder().ok().flatten())
-                else {
-                    let _ = lock.unlock();
-                    continue;
-                };
-                if cancelled.load(Ordering::Relaxed) {
-                    break;
-                }
-                let stop_job = Arc::new(AtomicBool::new(false));
-                jobs.lock().unwrap().active = Some((scope.clone(), Arc::clone(&stop_job)));
-                if let Err(error) = process_job(&index, &scope, &stop_job) {
-                    append_log(&index.profile, &format!("Index job stopped: {error:#}"));
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-                let _ = lock.unlock();
-                let mut jobs = jobs.lock().unwrap();
-                jobs.active = None;
-                jobs.pending.remove(&scope);
-                let cooldown = if stop_job.load(Ordering::Relaxed) {
-                    12
-                } else {
-                    300
-                };
-                let now = Instant::now();
-                jobs.finished
-                    .insert(scope, now + Duration::from_secs(cooldown));
-                jobs.finished.retain(|_, until| *until > now);
-            }
-        })
-    };
     let input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
     for line in input.lines() {
@@ -369,7 +286,9 @@ fn serve(profile: PathBuf) -> Result<()> {
                     Response::default()
                 } else {
                     let indexing = index.covers(&request.directory).unwrap_or(false)
-                        && queue(&request.directory, &jobs, Some(&sender));
+                        && index
+                            .next_requested_folder()
+                            .is_ok_and(|folder| folder.is_some());
                     let matches =
                         index
                             .search(&query, &request.directory)
@@ -387,12 +306,6 @@ fn serve(profile: PathBuf) -> Result<()> {
             break;
         }
     }
-    cancelled.store(true, Ordering::Relaxed);
-    if let Some((_, active)) = &jobs.lock().unwrap().active {
-        active.store(true, Ordering::Relaxed);
-    }
-    drop(sender);
-    let _ = job_thread.join();
     Ok(())
 }
 
@@ -491,6 +404,22 @@ fn main_result() -> Result<()> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+            System::Console::*,
+        };
+        // SAFETY: borrowed standard handles only. A helper must never keep a client pipe open.
+        unsafe {
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let handle = GetStdHandle(id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
     if let Err(error) = main_result() {
         if let Ok(profile) = profile() {
             let _ = fs::create_dir_all(&profile);
