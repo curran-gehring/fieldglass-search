@@ -352,7 +352,10 @@ impl Index {
     pub fn remove_folder(&self, directory: &Path) -> Result<()> {
         let db = self.connect()?;
         if db.execute("DELETE FROM roots WHERE path=?", [normalize(directory)])? != 0 {
-            db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            // The deletion is committed. Maintenance must not make a
+            // successful removal look like a failure when readers are active.
+            let _ = db
+                .execute_batch("PRAGMA incremental_vacuum(1024); PRAGMA wal_checkpoint(PASSIVE);");
         }
         Ok(())
     }

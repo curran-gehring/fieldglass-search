@@ -265,6 +265,23 @@ fn duration(value: Option<&str>) -> u64 {
         .map_or(0, |x| (x * 1000.0).round() as u64)
 }
 
+// A container can omit both duration fields. In that case let the
+// decoder signal EOF. Bound broken inputs whose seeks never reach EOF.
+fn sample_pending(start: u64, extent: u64) -> Result<bool> {
+    if extent == 0 && start >= 86_400_000 {
+        bail!("Unknown recording duration exceeded 24 hours");
+    }
+    Ok(extent == 0 || start < extent)
+}
+
+#[test]
+fn unknown_duration_continues_until_decoder_eof() {
+    assert!(sample_pending(AUDIO_STEP, 0).unwrap());
+    assert!(sample_pending(VIDEO_STEP, 0).unwrap());
+    assert!(!sample_pending(VIDEO_STEP, VIDEO_STEP).unwrap());
+    assert!(sample_pending(86_400_000, 0).is_err());
+}
+
 pub fn recording(
     path: &Path,
     closed: &AtomicBool,
@@ -279,7 +296,7 @@ pub fn recording(
     if !audio_done && let Some(stream) = info.streams.iter().find(|s| s.codec_type == "audio") {
         let extent = total.max(duration(stream.duration.as_deref()));
         let mut start = after_audio.map_or(0, |at| at.saturating_add(AUDIO_STEP));
-        while (start == 0 || start < extent) && !closed.load(Ordering::Relaxed) {
+        while !closed.load(Ordering::Relaxed) && sample_pending(start, extent)? {
             let at = seconds(start);
             let period = seconds(AUDIO_MS);
             let mut args = input(path, &at);
@@ -335,7 +352,7 @@ pub fn recording(
         let extent = total.max(duration(stream.duration.as_deref()));
         let stream = format!("0:{index}");
         let mut start = after_video.map_or(0, |at| at.saturating_add(VIDEO_STEP));
-        while (start == 0 || start < extent) && !closed.load(Ordering::Relaxed) {
+        while !closed.load(Ordering::Relaxed) && sample_pending(start, extent)? {
             let data = jpeg(closed, path, &seconds(start), &stream)?;
             if data.is_empty() {
                 break;

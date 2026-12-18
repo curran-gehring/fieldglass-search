@@ -477,6 +477,7 @@ pub fn run(index: Arc<Index>) -> Result<()> {
     let mut monitors = HashMap::<String, (Arc<AtomicBool>, thread::JoinHandle<()>)>::new();
     let mut check = Instant::now();
     let mut audit = Instant::now();
+    let mut release_model = None;
     loop {
         if shutdown.load(Ordering::Relaxed) || index.profile.join("stop-workers").exists() {
             return Ok(());
@@ -518,6 +519,12 @@ pub fn run(index: Arc<Index>) -> Result<()> {
             }
             check = Instant::now() + Duration::from_secs(4);
         }
+        if release_model.is_some_and(|at| Instant::now() >= at) {
+            // Only this process uses the watcher's session. Keep it warm
+            // during a burst, then release its child and sample cache.
+            *index.model.lock().unwrap() = Model::new(index.profile.join("gemma2"));
+            release_model = None;
+        }
         if Instant::now() >= audit {
             if index.due_roots().is_ok_and(|v| !v.is_empty())
                 || index.next_requested_folder().is_ok_and(|v| v.is_some())
@@ -536,6 +543,7 @@ pub fn run(index: Arc<Index>) -> Result<()> {
             && writer.try_lock().is_ok()
         {
             let result = index.drain_changes(&db, &shutdown, 16);
+            release_model = Some(Instant::now() + Duration::from_secs(60));
             writer.unlock()?;
             if let Err(e) = result {
                 append_log(&index.profile, &format!("Change processing: {e:#}"));
