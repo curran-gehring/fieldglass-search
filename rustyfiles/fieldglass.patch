@@ -40,16 +40,6 @@ index 1e72a7a..54a4026 100644
          let Some(loc) = parse_location(&text) else {
              self.focus_active(window, cx);
              cx.notify();
-diff --git a/crates/rf-app/src/bin/directlook.rs b/crates/rf-app/src/bin/directlook.rs
-index 402de1f..805f90d 100644
---- a/crates/rf-app/src/bin/directlook.rs
-+++ b/crates/rf-app/src/bin/directlook.rs
-@@ -1,4 +1,4 @@
--#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-+#![cfg_attr(windows, windows_subsystem = "windows")]
- 
- //! DirectLook: Hızlı Bakış, rustyfiles'tan ayrı süreç.
- 
 diff --git a/crates/rf-app/src/dock/search.rs b/crates/rf-app/src/dock/search.rs
 index cde1d2e..eec996b 100644
 --- a/crates/rf-app/src/dock/search.rs
@@ -121,7 +111,7 @@ index bc5d72a..884db4a 100644
              Note::IndexBuilding => t!("Dosya dizini hazırlanıyor: bazı dosyalar henüz çıkmayabilir"),
              Note::IndexOff => t!("Dosya araması kapalı: Ayarlar'da ad dizinini açın"),
 diff --git a/crates/rf-app/src/dock/start_pane.rs b/crates/rf-app/src/dock/start_pane.rs
-index c1e3ced..13d0b46 100644
+index c1e3ced..8578112 100644
 --- a/crates/rf-app/src/dock/start_pane.rs
 +++ b/crates/rf-app/src/dock/start_pane.rs
 @@ -103,7 +103,7 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
@@ -133,6 +123,24 @@ index c1e3ced..13d0b46 100644
              Target::Url { .. } => Kind::Link,
              Target::Web { .. } => Kind::Web,
              Target::RecycleBin => Kind::Folder,
+@@ -192,7 +192,7 @@ impl StartView {
+             // (a file, a folder or a program file that is an installed app's own program: the pin a Start tile can hold
+             // is that app's, so the row is offered only when the app is found — a program file also by its file name,
+             // a document or a folder only by its program, never by a name it merely shares with an app)
+-            Entry::Item(Item { target: Target::Path { path, .. }, .. }) => {
++            Entry::Item(Item { target: Target::Path { path, .. } | Target::Moment { path, .. }, .. }) => {
+                 let by_name = matches!(kind_of(entry), Kind::Program);
+                 match startpins::app_for_path(path, by_name, &self.apps) {
+                     Some(i) => Facts { pinned_start: self.pins.is_pinned(&self.apps[i].id), pin_start: true, ..Default::default() },
+@@ -288,7 +288,7 @@ impl StartView {
+             _ => None,
+         };
+         let path = match &entry {
+-            Entry::Item(Item { target: Target::Path { path, .. }, .. }) => Some(path.clone()),
++            Entry::Item(Item { target: Target::Path { path, .. } | Target::Moment { path, .. }, .. }) => Some(path.clone()),
+             _ => None,
+         };
+         match act {
 @@ -389,6 +389,7 @@ impl StartView {
                      sub.extend(self.detail.version.clone());
                      (item.title.clone().into(), picture, Some(sub.join(" · ")))
@@ -141,12 +149,25 @@ index c1e3ced..13d0b46 100644
                  Target::Url { url } => (item.title.clone().into(), glyph(L::Globe), Some(url.clone())),
                  Target::Web { query } => (
                      format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
+@@ -403,7 +404,11 @@ impl StartView {
+ 
+     /// The facts under the head, as label and value. A value that is still being read is a dash: its row keeps its place.
+     fn pane_info(&self, entry: &Entry) -> Vec<(&'static str, String)> {
+-        let Entry::Item(Item { target: Target::Path { path, dir }, .. }) = entry else { return Vec::new() };
++        let (path, dir) = match entry {
++            Entry::Item(Item { target: Target::Path { path, dir }, .. }) => (path, *dir),
++            Entry::Item(Item { target: Target::Moment { path, .. }, .. }) => (path, false),
++            _ => return Vec::new(),
++        };
+         let pending = |v: Option<String>| v.unwrap_or_else(|| "\u{2013}".to_string());
+         let mut rows = vec![(t!("Konum"), path.parent().map(|p| p.display().to_string()).unwrap_or_default())];
+         if !dir {
 diff --git a/crates/rf-app/src/fieldglass_search.rs b/crates/rf-app/src/fieldglass_search.rs
 new file mode 100644
-index 0000000..73edb41
+index 0000000..cb6a869
 --- /dev/null
 +++ b/crates/rf-app/src/fieldglass_search.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,214 @@
 +//! Optional local search provider. The child lives with rustyfiles and speaks JSON over stdio.
 +
 +use std::io::{self, BufRead, BufReader, Read, Write};
@@ -208,8 +229,11 @@ index 0000000..73edb41
 +                let _ = done.send(());
 +                result
 +            })?;
++            // Drain quick cancelled replies so the next query can reuse the warm model.
++            let mut abandoned = None;
 +            while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_millis(100)) {
-+                if alive.strong_count() == 0 || Instant::now() >= deadline {
++                if alive.strong_count() == 0 { abandoned.get_or_insert_with(Instant::now); }
++                if abandoned.is_some_and(|at| at.elapsed() >= Duration::from_millis(300)) || Instant::now() >= deadline {
 +                    let _ = child.kill();
 +                    break;
 +                }
@@ -230,7 +254,7 @@ index 0000000..73edb41
 +            }
 +            let page: Response = serde_json::from_str(&line)?;
 +            let more = page.more;
-+            reply.send(Some(page)).map_err(|_| io::ErrorKind::BrokenPipe)?;
++            let _ = reply.send(Some(page));
 +            if !more { return Ok(()); }
 +        }
 +    }
@@ -360,10 +384,10 @@ index 0000000..73edb41
 +}
 diff --git a/crates/rf-app/src/fieldglass_settings.rs b/crates/rf-app/src/fieldglass_settings.rs
 new file mode 100644
-index 0000000..cf3d8a3
+index 0000000..5d375e3
 --- /dev/null
 +++ b/crates/rf-app/src/fieldglass_settings.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,249 @@
 +//! Fieldglass index controls inside rustyfiles' native Search settings.
 +
 +use std::path::PathBuf;
@@ -456,7 +480,32 @@ index 0000000..cf3d8a3
 +    let Some(mut command) = crate::fieldglass_search::command() else {
 +        return Err(t!("Fieldglass başlatılamadı.").into());
 +    };
-+    let output = command.args(args).output().map_err(|e| e.to_string())?;
++    use std::io::Read;
++    use std::process::Stdio;
++    let mut child = command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
++    let read = |mut pipe: Box<dyn Read + Send>| std::thread::spawn(move || {
++        let mut bytes = Vec::new();
++        pipe.read_to_end(&mut bytes).map(|_| bytes).map_err(|e| e.to_string())
++    });
++    let stdout = read(Box::new(child.stdout.take().unwrap()));
++    let stderr = read(Box::new(child.stderr.take().unwrap()));
++    let start = Instant::now();
++    let status = loop {
++        match child.try_wait() {
++            Ok(Some(status)) => break status,
++            Ok(None) if start.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(50)),
++            _ => {
++                let _ = child.kill();
++                let _ = child.wait();
++                return Err("Fieldglass request timed out".into());
++            }
++        }
++    };
++    let output = std::process::Output {
++        status,
++        stdout: stdout.join().map_err(|_| "Fieldglass output unavailable")??,
++        stderr: stderr.join().map_err(|_| "Fieldglass error unavailable")??,
++    };
 +    if !output.status.success() {
 +        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
 +        return Err(if error.is_empty() { t!("Fieldglass isteği başarısız oldu.").into() } else { error });
@@ -589,7 +638,7 @@ index 0000000..cf3d8a3
 +    cards
 +}
 diff --git a/crates/rf-app/src/folder_view.rs b/crates/rf-app/src/folder_view.rs
-index df964cc..0f7a97d 100644
+index df964cc..2b918f1 100644
 --- a/crates/rf-app/src/folder_view.rs
 +++ b/crates/rf-app/src/folder_view.rs
 @@ -1382,6 +1382,8 @@ enum Msg {
@@ -765,6 +814,15 @@ index df964cc..0f7a97d 100644
                      self.apply_adaptive();
                      self.load_ms = Some(self.load_started.elapsed().as_millis());
                      if trace_live() {
+@@ -4235,7 +4315,7 @@ impl FolderView {
+         // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
+         if done && self.try_install_view(view) {
+             // sorted on the listing thread
+-        } else if done || self.entries.len() <= 20_000 {
++        } else if done || (self.native_search_done && !self.semantic_pending) || self.entries.len() <= 20_000 {
+             self.rebuild_visible();
+         } else if self.group != GroupBy::None {
+             // A rebuild sorts and groups everything, so one per batch would freeze the window: rebuild when the count has
 @@ -4415,7 +4495,7 @@ impl FolderView {
                          p.extend(b)
                      }
@@ -1112,18 +1170,8 @@ index 323b4f2..76d2c1b 100644
                  let prepared = viewer.prepare(&probe, cx);
                  this.viewer = viewer;
                  this.apply(prepared, resize, window, cx);
-diff --git a/crates/rf-app/src/main.rs b/crates/rf-app/src/main.rs
-index cbeb2f0..8f83e33 100644
---- a/crates/rf-app/src/main.rs
-+++ b/crates/rf-app/src/main.rs
-@@ -1,4 +1,4 @@
--#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-+#![cfg_attr(windows, windows_subsystem = "windows")]
- 
- fn main() {
-     rf_app::main();
 diff --git a/crates/rf-app/src/quick_search.rs b/crates/rf-app/src/quick_search.rs
-index b1fb62a..3ef2a43 100644
+index b1fb62a..840d003 100644
 --- a/crates/rf-app/src/quick_search.rs
 +++ b/crates/rf-app/src/quick_search.rs
 @@ -812,6 +812,7 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
@@ -1216,7 +1264,19 @@ index b1fb62a..3ef2a43 100644
  /// What was opened before (for the candidates it adds) and what use lifts an item by for this query: how often it is opened
  /// ([`boost`]) and whether it was chosen for these letters ([`pick_points`]).
  fn lifts(query: &str) -> (HashMap<String, Use>, impl Fn(&Target) -> i32) {
-@@ -1385,6 +1443,10 @@ pub struct QuickSearch {
+@@ -1264,7 +1322,10 @@ fn host(cx: &mut App) -> &mut Host {
+ 
+ pub fn close(cx: &mut App) {
+     if let Some(w) = host(cx).window.take() {
+-        let _ = w.update(cx, |_, window, _| window.remove_window());
++        let _ = w.update(cx, |this, window, _| {
++            this.semantic_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
++            window.remove_window();
++        });
+     }
+ }
+ 
+@@ -1385,9 +1446,19 @@ pub struct QuickSearch {
      glass: Option<crate::glass_watch::PopupGlass>,
      _glass_watch: Option<Task<()>>,
      _search: Option<Task<()>>,
@@ -1227,7 +1287,16 @@ index b1fb62a..3ef2a43 100644
      _subs: Vec<Subscription>,
  }
  
-@@ -1461,6 +1523,10 @@ impl QuickSearch {
++impl Drop for QuickSearch {
++    fn drop(&mut self) {
++        self.semantic_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
+ impl QuickSearch {
+     fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
+@@ -1461,6 +1532,10 @@ impl QuickSearch {
              glass,
              _glass_watch: glass_watch,
              _search: None,
@@ -1238,7 +1307,11 @@ index b1fb62a..3ef2a43 100644
              _subs: subs,
          };
          this.run_search(cx);
-@@ -1471,8 +1537,43 @@ impl QuickSearch {
+@@ -1468,11 +1543,47 @@ impl QuickSearch {
+     }
+ 
+     fn run_search(&mut self, cx: &mut Context<Self>) {
++        self.pending = None;
          self.generation += 1;
          let generation = self.generation;
          let query = self.input.read(cx).value().to_string();
@@ -1282,7 +1355,7 @@ index b1fb62a..3ef2a43 100644
          let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
          self._search = Some(cx.spawn(async move |this, cx| {
              let found = work.await;
-@@ -1481,6 +1582,7 @@ impl QuickSearch {
+@@ -1481,6 +1592,7 @@ impl QuickSearch {
                      return;
                  }
                  this.items = found.items;
@@ -1290,18 +1363,28 @@ index b1fb62a..3ef2a43 100644
                  this.index_building = found.index_building;
                  this.index_off = found.index_off;
                  this.items_generation = generation;
-@@ -1517,6 +1619,10 @@ impl QuickSearch {
+@@ -1517,6 +1629,20 @@ impl QuickSearch {
              self.pending = Some(how);
              return;
          }
 +        if self.semantic_pending && self.items.get(self.selected).is_none_or(|item| matches!(item.target, Target::Web { .. })) {
 +            self.pending = Some(how);
++            let generation = self.generation;
++            cx.spawn(async move |this, cx| {
++                cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
++                let _ = this.update(cx, |this, cx| {
++                    if this.generation == generation && let Some(how) = this.pending.take() {
++                        this.semantic_pending = false;
++                        this.activate(how, cx);
++                    }
++                });
++            }).detach();
 +            return;
 +        }
          let Some(item) = self.items.get(self.selected).cloned() else { return };
          let engine = cx.global::<Settings>().web_search;
          match (&item.target, how) {
-@@ -1531,7 +1637,7 @@ impl QuickSearch {
+@@ -1531,7 +1657,7 @@ impl QuickSearch {
                      }
                  });
              }
@@ -1310,7 +1393,7 @@ index b1fb62a..3ef2a43 100644
                  let msg = format!("{}{}", crate::workspace::SELECT_HERE_PREFIX, path.display());
                  cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
              }
-@@ -1539,6 +1645,10 @@ impl QuickSearch {
+@@ -1539,6 +1665,10 @@ impl QuickSearch {
                  rf_win::look::win::allow_any_foreground();
                  crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
              }
@@ -1321,7 +1404,7 @@ index b1fb62a..3ef2a43 100644
              (Target::Path { path, dir: true }, How::Open) => {
                  // a folder opens in rustyfiles
                  let msg = path.display().to_string();
-@@ -1683,7 +1793,7 @@ fn stays_open(me: isize, front: isize) -> bool {
+@@ -1683,7 +1813,7 @@ fn stays_open(me: isize, front: isize) -> bool {
  fn drag_path(target: &Target) -> Option<PathBuf> {
      match target {
          // `rf_win::dnd::data_object` requires a parent folder, so drive roots (e.g. `C:\`) cannot be dragged as items.
@@ -1330,7 +1413,7 @@ index b1fb62a..3ef2a43 100644
          _ => None,
      }
  }
-@@ -1750,12 +1860,13 @@ impl QuickSearch {
+@@ -1750,12 +1880,13 @@ impl QuickSearch {
                  let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
                  self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
              }
@@ -1345,7 +1428,7 @@ index b1fb62a..3ef2a43 100644
              Target::Url { .. } => L::Globe,
              Target::Web { .. } => L::Search,
              Target::Setting { .. } => L::Settings,
-@@ -1852,7 +1963,7 @@ impl Render for QuickSearch {
+@@ -1852,7 +1983,7 @@ impl Render for QuickSearch {
              };
              let hint = if sel {
                  match &item.target {

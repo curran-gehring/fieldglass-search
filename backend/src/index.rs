@@ -80,7 +80,7 @@ impl WalkReport {
 
 pub struct Index {
     pub profile: PathBuf,
-    model: Mutex<Model>,
+    model: Arc<Mutex<Model>>,
 }
 
 pub fn normalize(path: &Path) -> String {
@@ -214,7 +214,7 @@ fn cosine(vector: &[u8], query: &[f32]) -> f32 {
 impl Index {
     pub fn open(profile: PathBuf) -> Result<Arc<Self>> {
         fs::create_dir_all(&profile)?;
-        let model = Mutex::new(Model::new(profile.join("gemma2")));
+        let model = Arc::new(Mutex::new(Model::new(profile.join("gemma2"))));
         let index = Arc::new(Self { profile, model });
         index.connect()?.execute_batch("
             PRAGMA auto_vacuum=INCREMENTAL;
@@ -254,6 +254,10 @@ impl Index {
                 directories INTEGER NOT NULL DEFAULT 0, eligible INTEGER NOT NULL DEFAULT 0,
                 refresh INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0,
                 job_issue TEXT);
+            CREATE TABLE IF NOT EXISTS request_versions(path TEXT PRIMARY KEY REFERENCES roots(path) ON DELETE CASCADE, token INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS audit_version AFTER UPDATE OF refresh ON rust_coverage WHEN NEW.refresh=1 BEGIN
+                INSERT INTO request_versions VALUES(NEW.path,random()) ON CONFLICT(path) DO UPDATE SET token=excluded.token;
+            END;
         ")?;
         // Serialize schema inspection and ALTER across watcher, audit and search processes.
         let mut db = index.connect()?;
@@ -330,6 +334,10 @@ impl Index {
         }
         tx.execute("INSERT OR IGNORE INTO roots VALUES (?)", [&scope])?;
         tx.execute(
+            "INSERT OR REPLACE INTO request_versions VALUES(?,random())",
+            [&scope],
+        )?;
+        tx.execute(
             "INSERT OR IGNORE INTO rust_index_requests VALUES (?)",
             [&scope],
         )?;
@@ -368,9 +376,35 @@ impl Index {
             .optional()?)
     }
 
+    pub fn request_version(&self, path: &str) -> Result<Option<i64>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT token FROM request_versions WHERE path=?",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    #[cfg(test)]
     pub fn complete_request(&self, path: &str) -> Result<()> {
+        self.finish_request(path, self.request_version(path)?)
+    }
+
+    pub fn finish_request(&self, path: &str, token: Option<i64>) -> Result<()> {
         let mut db = self.connect()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT token FROM request_versions WHERE path=?",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current != token {
+            return Ok(());
+        }
         tx.execute("DELETE FROM rust_index_requests WHERE path=?", [path])?;
         tx.execute(
             "UPDATE rust_coverage SET refresh=0,retry=0,job_issue=NULL WHERE path=?",
@@ -933,7 +967,7 @@ impl Index {
             }
             results.extend(folders);
         }
-        if !meaningful_query(query) || !self.model.lock().unwrap().available() {
+        if !meaningful_query(query) {
             return Ok(results);
         }
         let pending = db.query_row(
@@ -944,9 +978,28 @@ impl Index {
         if !pending {
             return Ok(results);
         }
-        let needle = match self.model.lock().unwrap().query(query) {
-            Ok(needle) => needle,
-            Err(_) => return Ok(results),
+        // Preserve lexical results if the model is busy, cold or offline.
+        let (send, recv) = std::sync::mpsc::channel();
+        let model = self.model.clone();
+        let text = query.to_owned();
+        std::thread::Builder::new().spawn(move || {
+            let until = Instant::now() + Duration::from_millis(350);
+            loop {
+                if let Ok(mut m) = model.try_lock() {
+                    if m.available() {
+                        let _ = send.send(m.query(&text));
+                    }
+                    break;
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })?;
+        let budget = if results.is_empty() { 15 } else { 3 };
+        let Ok(Ok(needle)) = recv.recv_timeout(Duration::from_secs(budget)) else {
+            return Ok(results);
         };
         let mut ranked: HashMap<String, (f32, Match)> = HashMap::new();
         {
@@ -1189,6 +1242,32 @@ fn add_hit(best: &mut HashMap<String, (f32, Match)>, score: f32, hit: Match) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_cannot_erase_new_audit_or_add() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        fs::create_dir(&root)?;
+        let index = Index::open(tmp.path().join("profile"))?;
+        let key = index.add_folder(&root)?;
+        let token = index.request_version(&key)?;
+        index.audit_root(&key)?;
+        index.finish_request(&key, token)?;
+        assert_eq!(
+            index.next_requested_folder()?.as_deref(),
+            Some(key.as_str())
+        );
+        let token = index.request_version(&key)?;
+        index.add_folder(&root)?;
+        index.finish_request(&key, token)?;
+        assert_eq!(
+            index.next_requested_folder()?.as_deref(),
+            Some(key.as_str())
+        );
+        index.complete_request(&key)?;
+        assert_eq!(index.next_requested_folder()?, None);
+        Ok(())
+    }
 
     #[test]
     fn mixed_case_name_and_historical_timestamp_survive_scan() -> Result<()> {

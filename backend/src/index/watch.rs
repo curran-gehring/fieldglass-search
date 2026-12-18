@@ -461,11 +461,24 @@ pub fn run(index: Arc<Index>) -> Result<()> {
     }
     let db = index.connect()?;
     let writer = writer_lock(&index)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal = Arc::downgrade(&shutdown);
+    let marker = index.profile.join("stop-workers");
+    thread::spawn(move || {
+        while let Some(flag) = signal.upgrade() {
+            if marker.exists() {
+                flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            drop(flag);
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
     let mut monitors = HashMap::<String, (Arc<AtomicBool>, thread::JoinHandle<()>)>::new();
     let mut check = Instant::now();
     let mut audit = Instant::now();
     loop {
-        if index.profile.join("stop-workers").exists() {
+        if shutdown.load(Ordering::Relaxed) || index.profile.join("stop-workers").exists() {
             return Ok(());
         }
         if Instant::now() >= check {
@@ -522,7 +535,7 @@ pub fn run(index: Arc<Index>) -> Result<()> {
             .unwrap_or(false)
             && writer.try_lock().is_ok()
         {
-            let result = index.drain_changes(&db, &AtomicBool::new(false), 16);
+            let result = index.drain_changes(&db, &shutdown, 16);
             writer.unlock()?;
             if let Err(e) = result {
                 append_log(&index.profile, &format!("Change processing: {e:#}"));

@@ -19,6 +19,7 @@ const PROJECTION: &str = "mmproj-embeddinggemma-2-Q8_0.gguf";
 pub struct Model {
     dir: PathBuf,
     session: Option<Session>,
+    retry: Option<Instant>,
     samples: HashMap<[u8; 32], Vec<f32>>,
     order: VecDeque<[u8; 32]>,
 }
@@ -84,6 +85,7 @@ impl Model {
         Self {
             dir,
             session: None,
+            retry: None,
             samples: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -135,7 +137,14 @@ impl Model {
         };
         if restart {
             self.session = None;
-            self.session = Some(Session::start(&self.dir)?);
+            if self.retry.is_some_and(|at| Instant::now() < at) {
+                anyhow::bail!("Runtime startup cooling down");
+            }
+            self.session =
+                Some(Session::start(&self.dir).inspect_err(|_| {
+                    self.retry = Some(Instant::now() + Duration::from_secs(60))
+                })?);
+            self.retry = None;
         }
         let session = self.session.as_ref().expect("model started");
         let data = serde_json::to_vec(&json!({ "input": input }))?;

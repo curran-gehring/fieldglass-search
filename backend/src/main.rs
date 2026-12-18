@@ -172,9 +172,10 @@ fn writer_lock(index: &Index) -> Result<File> {
 }
 
 fn process_job(index: &Index, folder: &str, cancelled: &AtomicBool) -> Result<()> {
+    let token = index.request_version(folder)?;
     match run_job(index, Path::new(folder), cancelled) {
         _ if cancelled.load(Ordering::Relaxed) => Ok(()),
-        Ok(()) => index.complete_request(folder),
+        Ok(()) => index.finish_request(folder, token),
         Err(error) => {
             index.defer_request(folder, &format!("{error:#}"))?;
             append_log(
@@ -460,8 +461,9 @@ fn main_result() -> Result<()> {
             let lock = writer_lock(&index)?;
             lock.try_lock()
                 .context("Another Fieldglass process is indexing")?;
+            let token = index.request_version(&normalize(&path))?;
             run_job(&index, &path, &AtomicBool::new(false))?;
-            index.complete_request(&normalize(&path))
+            index.finish_request(&normalize(&path), token)
         }
         Some("--add-folder") => {
             let path = PathBuf::from(args.next().context("Supply a folder to add")?);
