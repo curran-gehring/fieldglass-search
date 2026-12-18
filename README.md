@@ -34,7 +34,7 @@ The watcher continues after the window closes and exits when you remove the last
 
 A separate check discovers missing file paths while extraction and embedding continue. It runs when a folder is added, when the launcher starts with a check due, and while the watcher or search provider is running. A successful check is due again after 24 hours. An incomplete check is due again after five minutes. The next launch picks up overdue work.
 
-An inaccessible folder keeps its existing index entries until a complete scan can verify removals. Settings shows an incomplete scan warning when work is queued for retry. Run `fieldglass.exe --status` to see the affected folder and first error. A complete folder check means the scanner walked the accessible tree under its inclusion rules. Content extraction can still be in progress.
+An inaccessible folder keeps its existing index entries until a complete scan can verify removals. Settings shows an incomplete scan warning when work is queued for retry. Run `fieldglass.exe --status | Out-Host` in PowerShell to see the affected folder and first error. A complete folder check means the scanner walked the accessible tree under its inclusion rules. Content extraction can still be in progress.
 
 Discovery only catalogs supported file types. It skips Office lock files beginning with `~$`, links, Windows reparse points, the Fieldglass profile, and selected system, cache, dependency, and version-control directories. Cloud placeholders and linked folders may therefore need a local copy in a selected folder.
 

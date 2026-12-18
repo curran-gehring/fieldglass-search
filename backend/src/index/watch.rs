@@ -27,6 +27,8 @@ fn link(meta: &fs::Metadata) -> bool {
 }
 
 fn allowed(root: &Path, path: &Path, profile: &Path) -> bool {
+    let folded = normalize(path);
+    let path = Path::new(&folded);
     valid_scope(path)
         && path != root
         && path.starts_with(root)
@@ -126,7 +128,7 @@ impl Index {
                     }
                 } else if m.is_file() && declared_category(&path).is_some() {
                     if known.remove(&key) != Some((time_ns(&m)?, m.len() as i64)) {
-                        changes.push(key);
+                        changes.push(display_path(&path));
                     }
                 }
             }
@@ -160,6 +162,13 @@ impl Index {
             return Ok(());
         }
         let mut db = self.connect()?;
+        let actual = r.join(
+            p.components()
+                .skip(r.components().count())
+                .collect::<PathBuf>(),
+        );
+        let p = actual.as_path();
+        let path = actual.to_str().unwrap();
         let meta = checked_meta(r, p)?;
         if meta.is_none() {
             let (low, high) = scope_bounds(p);
@@ -190,6 +199,7 @@ impl Index {
         let mut stored = path.to_owned();
         if !force
             && let Some((old, t, n)) = &prior
+            && old == path
             && (*t, *n) == (mtime, size)
         {
             stored = old.clone();
@@ -411,7 +421,7 @@ fn monitor(index: Arc<Index>, root: String, stop: Arc<AtomicBool>) -> Result<()>
                 )
             );
             for p in event.paths {
-                let key = normalize(&p);
+                let key = display_path(&p);
                 let file = Path::new(&key);
                 if !allowed(path, file, &profile) {
                     continue;
@@ -459,7 +469,14 @@ pub fn run(index: Arc<Index>) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= check {
-            let roots = index.roots()?;
+            let roots = match index.roots() {
+                Ok(v) => v,
+                Err(e) => {
+                    append_log(&index.profile, &format!("Retrying watch roots: {e:#}"));
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+            };
             monitors.retain(|root, (stop, job)| {
                 if !roots.contains(root) || job.is_finished() {
                     stop.store(true, Ordering::Relaxed);
@@ -489,16 +506,21 @@ pub fn run(index: Arc<Index>) -> Result<()> {
             check = Instant::now() + Duration::from_secs(4);
         }
         if Instant::now() >= audit {
-            if !index.due_roots()?.is_empty() || index.next_requested_folder()?.is_some() {
+            if index.due_roots().is_ok_and(|v| !v.is_empty())
+                || index.next_requested_folder().is_ok_and(|v| v.is_some())
+            {
                 crate::start_audit();
             }
             audit = Instant::now() + Duration::from_secs(60);
         }
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM watch_queue WHERE due<=unixepoch())",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? && writer.try_lock().is_ok()
+        if db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_queue WHERE due<=unixepoch())",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+            && writer.try_lock().is_ok()
         {
             let result = index.drain_changes(&db, &AtomicBool::new(false), 16);
             writer.unlock()?;

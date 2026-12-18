@@ -1,3 +1,45 @@
+diff --git a/crates/rf-app/src/address_cmd.rs b/crates/rf-app/src/address_cmd.rs
+index 1e72a7a..54a4026 100644
+--- a/crates/rf-app/src/address_cmd.rs
++++ b/crates/rf-app/src/address_cmd.rs
+@@ -56,6 +56,37 @@ impl Workspace {
+     ///
+     /// Called by the Enter handler of the address field only.
+     pub(super) fn enter_address_text(&mut self, text: String, from_completion: bool, window: &mut Window, cx: &mut Context<Self>) {
++        if !from_completion && self.picker().is_none() && address_query(&text) {
++            let tab = self.active_tab().clone();
++            let original = tab.read(cx).location().clone();
++            let dir = match &original {
++                Location::Path(p) if !rf_win::ftp::is_remote(p) && rf_win::network::server_root(p).is_none() && crate::archive_view::split(p).is_none() => Some(p.clone()),
++                _ => None,
++            };
++            let query = text.trim().to_owned();
++            let input = query.clone();
++            let commands = cx.global::<crate::settings::Settings>().address_commands;
++            let archives = cx.global::<crate::settings::Settings>().browse_archives;
++            let work = cx.background_spawn(async move {
++                if input.contains(['*', '?', ':']) || (dir.is_none() && !commands) {
++                    return Outcome::Neither;
++                }
++                resolve_and_run(&input, Path::new(&input), dir.as_deref(), commands, archives)
++            });
++            self.focus_active(window, cx);
++            cx.spawn_in(window, async move |this, cx| {
++                let outcome = work.await;
++                let _ = this.update_in(cx, |ws, window, cx| {
++                    if tab.read(cx).location() != &original || ws.editing_address { return; }
++                    if matches!(outcome, Outcome::Neither) {
++                        crate::settings::update(cx, |s| remember_search(&mut s.search_history, &query));
++                    }
++                    ws.finish_address_text(outcome, tab, Location::Search {root: PathBuf::new(), query}, window, cx);
++                });
++            }).detach();
++            cx.notify();
++            return;
++        }
+         let Some(loc) = parse_location(&text) else {
+             self.focus_active(window, cx);
+             cx.notify();
 diff --git a/crates/rf-app/src/bin/directlook.rs b/crates/rf-app/src/bin/directlook.rs
 index 402de1f..805f90d 100644
 --- a/crates/rf-app/src/bin/directlook.rs
@@ -101,16 +143,16 @@ index c1e3ced..13d0b46 100644
                      format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
 diff --git a/crates/rf-app/src/fieldglass_search.rs b/crates/rf-app/src/fieldglass_search.rs
 new file mode 100644
-index 0000000..ff4fd43
+index 0000000..73edb41
 --- /dev/null
 +++ b/crates/rf-app/src/fieldglass_search.rs
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,211 @@
 +//! Optional local search provider. The child lives with rustyfiles and speaks JSON over stdio.
 +
 +use std::io::{self, BufRead, BufReader, Read, Write};
 +use std::path::{Path, PathBuf};
 +use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-+use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock, Weak};
 +use std::sync::mpsc::{self, SyncSender};
 +use std::time::{Duration, Instant};
 +
@@ -156,20 +198,39 @@ index 0000000..ff4fd43
 +        Ok(Self { child, input, output })
 +    }
 +
-+    fn query(&mut self, request: &Request, reply: &mpsc::Sender<Option<Response>>) -> io::Result<()> {
-+        serde_json::to_writer(&mut self.input, request)?;
-+        writeln!(self.input)?;
-+        self.input.flush()?;
++    fn query(&mut self, request: &Request, reply: &mpsc::Sender<Option<Response>>, alive: &Weak<()>, deadline: Instant) -> io::Result<()> {
++        // A blocked pipe must not occupy the shared worker after cancellation.
++        let Self { child, input, output } = self;
++        std::thread::scope(|scope| {
++            let (done, wait) = mpsc::channel();
++            let task = std::thread::Builder::new().spawn_scoped(scope, move || {
++                let result = Self::exchange(input, output, request, reply);
++                let _ = done.send(());
++                result
++            })?;
++            while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_millis(100)) {
++                if alive.strong_count() == 0 || Instant::now() >= deadline {
++                    let _ = child.kill();
++                    break;
++                }
++            }
++            task.join().unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
++        })
++    }
++
++    fn exchange(input: &mut ChildStdin, output: &mut BufReader<ChildStdout>, request: &Request, reply: &mpsc::Sender<Option<Response>>) -> io::Result<()> {
++        serde_json::to_writer(&mut *input, request)?;
++        writeln!(input)?;
++        input.flush()?;
 +        loop {
 +            let mut line = String::new();
-+            let size = (&mut self.output).take(16 * 1024 * 1024).read_line(&mut line)?;
++            let size = (&mut *output).take(16 * 1024 * 1024).read_line(&mut line)?;
 +            if size == 0 || !line.ends_with('\n') {
 +                return Err(io::ErrorKind::InvalidData.into());
 +            }
 +            let page: Response = serde_json::from_str(&line)?;
 +            let more = page.more;
-+            // Drain all pages even when the UI has moved on to a different query.
-+            let _ = reply.send(Some(page));
++            reply.send(Some(page)).map_err(|_| io::ErrorKind::BrokenPipe)?;
 +            if !more { return Ok(()); }
 +        }
 +    }
@@ -192,7 +253,7 @@ index 0000000..ff4fd43
 +    }
 +}
 +
-+type Work = (Request, mpsc::Sender<Option<Response>>);
++type Work = (Request, mpsc::Sender<Option<Response>>, Weak<()>, Instant);
 +static WORKER: OnceLock<SyncSender<Work>> = OnceLock::new();
 +
 +fn worker() -> &'static SyncSender<Work> {
@@ -200,11 +261,12 @@ index 0000000..ff4fd43
 +        let (tx, rx) = mpsc::sync_channel::<Work>(2);
 +        std::thread::spawn(move || {
 +            let mut provider = None;
-+            for (request, reply) in rx {
++            for (request, reply, alive, deadline) in rx {
++                if alive.strong_count() == 0 || Instant::now() >= deadline { continue; }
 +                if provider.is_none() {
 +                    provider = Provider::start().ok();
 +                }
-+                let response = provider.as_mut().and_then(|p| p.query(&request, &reply).ok());
++                let response = provider.as_mut().and_then(|p| p.query(&request, &reply, &alive, deadline).ok());
 +                if response.is_none() {
 +                    provider = None;
 +                    let _ = reply.send(None);
@@ -241,12 +303,13 @@ index 0000000..ff4fd43
 +}
 +
 +pub(crate) fn search(directory: &Path, query: &str, cancelled: impl Fn() -> bool, mut emit: impl FnMut(Vec<Hit>)) {
++    let alive = Arc::new(());
 +    let deadline = Instant::now() + Duration::from_secs(35);
 +    let mut sent = std::collections::HashSet::new();
 +    while Instant::now() < deadline && !cancelled() {
 +        let (tx, rx) = mpsc::channel();
 +        let request = Request { directory: directory.to_path_buf(), query: query.to_string(), batches: true };
-+        if worker().try_send((request, tx)).is_err() {
++        if worker().try_send((request, tx, Arc::downgrade(&alive), deadline)).is_err() {
 +            std::thread::sleep(Duration::from_millis(250));
 +            continue;
 +        }
@@ -263,7 +326,7 @@ index 0000000..ff4fd43
 +                in_scope(&h.path, directory) && sent.insert(key(&h.path))).collect();
 +            if !matches.is_empty() { emit(matches); }
 +            if !response.more {
-+                if !response.indexing { return; }
++                if !response.indexing || !sent.is_empty() || directory.as_os_str().is_empty() { return; }
 +                break;
 +            }
 +        }
@@ -526,7 +589,7 @@ index 0000000..cf3d8a3
 +    cards
 +}
 diff --git a/crates/rf-app/src/folder_view.rs b/crates/rf-app/src/folder_view.rs
-index df964cc..2d65fff 100644
+index df964cc..0f7a97d 100644
 --- a/crates/rf-app/src/folder_view.rs
 +++ b/crates/rf-app/src/folder_view.rs
 @@ -1382,6 +1382,8 @@ enum Msg {
@@ -588,7 +651,16 @@ index df964cc..2d65fff 100644
      pub fn back(&mut self, cx: &mut Context<Self>) {
          // in Settings a sub-page goes back to its category's cards first (the tab's history has one place for all of Settings)
          if *self.location() == Location::Settings && crate::settings_view::go_up(cx) {
-@@ -3622,6 +3639,10 @@ impl FolderView {
+@@ -3594,6 +3611,8 @@ impl FolderView {
+     }
+ 
+     fn load_inner(&mut self, soft: bool, cx: &mut Context<Self>) {
++        // Search row indices and timed hits are tied to one entries generation.
++        let soft = soft && !matches!(self.location(), Location::Search { .. });
+         self.cancel.store(true, Ordering::Relaxed);
+         self.cancel = Arc::new(AtomicBool::new(false));
+         self.generation += 1;
+@@ -3622,6 +3641,10 @@ impl FolderView {
              self.grouped_at = 0;
              self.photo_aspects.clear();
              self.parents.clear();
@@ -599,7 +671,7 @@ index df964cc..2d65fff 100644
              self.shell_items.clear();
              self.shell_kept.clear();
              self.shell_title = None;
-@@ -3886,6 +3907,20 @@ impl FolderView {
+@@ -3886,6 +3909,20 @@ impl FolderView {
              let include_hidden = self.filter.show_hidden;
              let use_index = cx.global::<crate::settings::Settings>().search_index;
              let max_results = cx.global::<crate::settings::Settings>().search_max_results.max(1);
@@ -620,7 +692,7 @@ index df964cc..2d65fff 100644
              // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
              let tag_paths: Option<Vec<PathBuf>> = {
                  let lower = rf_core::entry::fold_case(&query);
-@@ -4166,9 +4201,51 @@ impl FolderView {
+@@ -4166,9 +4203,51 @@ impl FolderView {
                      self.entries_gen += 1;
                  }
                  Msg::Hits(es, ps) => {
@@ -674,7 +746,7 @@ index df964cc..2d65fff 100644
                  }
                  Msg::Shell(es, items) => {
                      for (e, item) in es.into_iter().zip(items) {
-@@ -4193,7 +4270,8 @@ impl FolderView {
+@@ -4193,7 +4272,8 @@ impl FolderView {
                  Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
                  Msg::Done(r) => {
                      done = true;
@@ -684,7 +756,7 @@ index df964cc..2d65fff 100644
                      // (grouped by tag: the new listing's folders' Windows tags, issue 655)
                      self.read_windows_tags(cx);
                      // what the kept list showed and the new listing did not find is gone now (not when the listing failed or stopped)
-@@ -4207,7 +4285,7 @@ impl FolderView {
+@@ -4207,7 +4287,7 @@ impl FolderView {
                          self.entries_gen += 1;
                      }
                      self.measure_all_for_size_sort(cx);
@@ -693,7 +765,7 @@ index df964cc..2d65fff 100644
                      self.apply_adaptive();
                      self.load_ms = Some(self.load_started.elapsed().as_millis());
                      if trace_live() {
-@@ -4415,7 +4493,7 @@ impl FolderView {
+@@ -4415,7 +4495,7 @@ impl FolderView {
                          p.extend(b)
                      }
                  }
@@ -702,7 +774,7 @@ index df964cc..2d65fff 100644
                  Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                      // The folder we are showing was deleted/renamed away: step up.
                      self.soft_pending = None;
-@@ -8807,6 +8885,13 @@ impl FolderView {
+@@ -8807,6 +8887,13 @@ impl FolderView {
          }
          let Some(path) = self.path_of(ei) else { return };
          let e = &self.entries[ei as usize];
@@ -716,7 +788,7 @@ index df964cc..2d65fff 100644
          // a later part of a split archive opens the whole archive, from its first part when that is listed here too
          let first = crate::archive_view::first_part(&path)
              .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));
-@@ -13913,6 +13998,27 @@ fn tagged_hit(
+@@ -13913,6 +14000,27 @@ fn tagged_hit(
      (entry, parent.unwrap_or(path).into())
  }
  
@@ -920,7 +992,7 @@ index ac1ace1..950b4cb 100644
      fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement;
      fn more_menu(&self) -> Vec<MoreItem> {
 diff --git a/crates/rf-app/src/look/viewers/video.rs b/crates/rf-app/src/look/viewers/video.rs
-index 0ec141b..6f1a9d5 100644
+index 0ec141b..4682497 100644
 --- a/crates/rf-app/src/look/viewers/video.rs
 +++ b/crates/rf-app/src/look/viewers/video.rs
 @@ -82,6 +82,7 @@ pub struct VideoViewer {
@@ -977,7 +1049,7 @@ index 0ec141b..6f1a9d5 100644
                  let mut p = Player::new(media, sink());
                  p.set_volume(volume);
                  p.set_loop(looping);
-+                if let Some(ms) = self.start_ms.take() {
++                if p.state().duration > 0.0 && let Some(ms) = self.start_ms.take() {
 +                    p.seek((ms as f64 / 1000.0).min(p.state().duration));
 +                }
                  p.play();
@@ -1425,7 +1497,7 @@ index 48fe93a..3d7d5ec 100644
          p,
          L::Search,
 diff --git a/crates/rf-app/src/workspace.rs b/crates/rf-app/src/workspace.rs
-index f281a6c..d6fb56b 100644
+index f281a6c..2f270a0 100644
 --- a/crates/rf-app/src/workspace.rs
 +++ b/crates/rf-app/src/workspace.rs
 @@ -796,6 +796,8 @@ pub struct Workspace {
@@ -1446,24 +1518,15 @@ index f281a6c..d6fb56b 100644
          let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ada ya da *.pdf gibi bir kalıba göre arayın; Enter alt klasörlere de bakar")));
          let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
  
-@@ -2389,6 +2391,16 @@ impl Workspace {
+@@ -2389,6 +2391,7 @@ impl Workspace {
                      Some(p) => p.to_string_lossy().into_owned(),
                      None => input.read(cx).value().to_string(),
                  };
-+                if !from_completion && this.picker().is_none() && address_query(&text) {
-+                    let q = text.trim().to_owned();
-+                    this.preview_address_query(q.clone(), cx);
-+                    crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-+                    this.finish_address_edit();
-+                    this.focus_active(window, cx);
-+                    cx.notify();
-+                    return;
-+                }
 +                this.cancel_address_preview(cx);
                  this.finish_address_edit();
                  if text.trim().to_lowercase().starts_with("shell:") {
                      // resolve in the background (shell namespace), then navigate
-@@ -2417,7 +2429,12 @@ impl Workspace {
+@@ -2417,7 +2420,12 @@ impl Workspace {
                  this.addr_sel = None;
                  if this.editing_address {
                      let text = input.read(cx).value().to_string();
@@ -1477,7 +1540,7 @@ index f281a6c..d6fb56b 100644
                  }
              }
              _ => {}
-@@ -2606,6 +2623,8 @@ impl Workspace {
+@@ -2606,6 +2614,8 @@ impl Workspace {
              address,
              editing_address: false,
              address_edit_loc: None,
@@ -1486,7 +1549,7 @@ index f281a6c..d6fb56b 100644
              search_mode: false,
              search_everywhere: false,
              frame_dark: None,
-@@ -4866,7 +4885,68 @@ impl Workspace {
+@@ -4866,7 +4876,71 @@ impl Workspace {
          self.active_tab().clone().update(cx, f);
      }
  
@@ -1506,6 +1569,7 @@ index f281a6c..d6fb56b 100644
 +                true
 +            });
 +            if !matches!(started, Ok(true)) { return; }
++            let expected = q.clone();
 +            let apps = cx.background_spawn(async move {
 +                let folded = crate::quick_search::fold(&q);
 +                let list = crate::quick_search::apps();
@@ -1516,6 +1580,8 @@ index f281a6c..d6fb56b 100644
 +                matches.into_iter().take(2).map(|(_, app)| app.clone()).collect::<Vec<_>>()
 +            }).await;
 +            let _ = this.update(cx, |ws, cx| {
++                if !ws.editing_address || ws.tabs.is_empty() || ws.active_tab() != &tab
++                    || ws.address.read(cx).value().trim() != expected { return; }
 +                ws.address_apps = apps;
 +                cx.notify();
 +            });
@@ -1555,7 +1621,7 @@ index f281a6c..d6fb56b 100644
          self.editing_address = false;
          self.address_edit_loc = None;
          self.clear_suggestions();
-@@ -4883,6 +4963,7 @@ impl Workspace {
+@@ -4883,6 +4957,7 @@ impl Workspace {
      }
  
      fn clear_suggestions(&mut self) {
@@ -1563,7 +1629,7 @@ index f281a6c..d6fb56b 100644
          self.addr_suggest.clear();
          self.addr_sel = None;
          self._addr_task = None;
-@@ -4948,6 +5029,7 @@ impl Workspace {
+@@ -4948,6 +5023,7 @@ impl Workspace {
          if self.addr_suggest.is_empty() {
              if ev.keystroke.key == "escape" {
                  cx.stop_propagation();
@@ -1571,7 +1637,7 @@ index f281a6c..d6fb56b 100644
                  self.finish_address_edit();
                  self.focus_active(window, cx);
                  cx.notify();
-@@ -6949,7 +7031,7 @@ impl Workspace {
+@@ -6949,7 +7025,7 @@ impl Workspace {
              self.render_breadcrumb(&loc, p, window, cx).into_any_element()
          };
          let focused = self.editing_address || searching;
@@ -1580,7 +1646,7 @@ index f281a6c..d6fb56b 100644
              h_flex()
                  .id("search-chip")
                  .when(!chrome.compact, |d| d.flex_shrink_0())
-@@ -7061,6 +7143,24 @@ impl Workspace {
+@@ -7061,6 +7137,24 @@ impl Workspace {
              .when(searching && !chrome.compact, |d| d.child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
              .child(div().flex_1().min_w_0().overflow_hidden().child(field))
              .children(suggestions)
@@ -1605,7 +1671,7 @@ index f281a6c..d6fb56b 100644
              .children(chip)
              .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
              // (issue 736: while searching, the globe widens the scope to every indexed drive —
-@@ -7132,6 +7232,14 @@ impl Workspace {
+@@ -7132,6 +7226,14 @@ impl Workspace {
      }
  
      fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1620,7 +1686,7 @@ index f281a6c..d6fb56b 100644
          self.search_mode = true;
          self.search_hist_sel = None;
          self.finish_address_edit();
-@@ -7155,7 +7263,11 @@ impl Workspace {
+@@ -7155,7 +7257,11 @@ impl Workspace {
                  // leave a recursive search result back to its folder
                  // (a search started on Home has no folder: back to Home)
                  if let Location::Search { root, .. } = v.location().clone() {
@@ -1633,7 +1699,7 @@ index f281a6c..d6fb56b 100644
                  }
              });
          }
-@@ -13179,8 +13291,41 @@ fn address_edit_stale(editing_address: bool, edit_loc: Option<&Location>, curren
+@@ -13179,8 +13285,41 @@ fn address_edit_stale(editing_address: bool, edit_loc: Option<&Location>, curren
      editing_address && edit_loc.is_some_and(|loc| loc != current_loc)
  }
  

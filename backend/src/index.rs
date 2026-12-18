@@ -84,15 +84,23 @@ pub struct Index {
 }
 
 pub fn normalize(path: &Path) -> String {
+    let value = display_path(path);
+    if cfg!(windows) {
+        value.to_lowercase()
+    } else {
+        value
+    }
+}
+fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if cfg!(windows) {
         let text = text.replace('/', "\\");
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{}", unc).to_lowercase()
+            format!(r"\\{}", unc)
         } else if let Some(drive) = text.strip_prefix(r"\\?\") {
-            drive.to_lowercase()
+            drive.to_owned()
         } else {
-            text.to_lowercase()
+            text
         }
     } else {
         text.into_owned()
@@ -178,11 +186,11 @@ fn declared_category(path: &Path) -> Option<&'static str> {
 }
 
 fn time_ns(meta: &fs::Metadata) -> Result<i64> {
-    Ok(meta
-        .modified()?
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos()
-        .try_into()?)
+    let nanos = match meta.modified()?.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Ok(nanos.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
 fn encode(vector: &[f32]) -> Vec<u8> {
@@ -247,7 +255,9 @@ impl Index {
                 refresh INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0,
                 job_issue TEXT);
         ")?;
-        let connection = index.connect()?;
+        // Serialize schema inspection and ALTER across watcher, audit and search processes.
+        let mut db = index.connect()?;
+        let connection = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let location = connection
             .query_row(
                 "SELECT 1 FROM pragma_table_info('media_moments') WHERE name='location'",
@@ -261,6 +271,7 @@ impl Index {
                 [],
             )?;
         }
+        connection.commit()?;
         Ok(index)
     }
 
@@ -268,6 +279,7 @@ impl Index {
         let db = Connection::open(self.profile.join("library.sqlite"))?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "recursive_triggers", true)?;
         db.create_collation("FIELDGLASS_PATH", |a, b| {
             if cfg!(windows) {
                 a.to_lowercase().cmp(&b.to_lowercase())
@@ -539,6 +551,7 @@ impl Index {
             };
             let key = normalize(path);
             let prior = known.remove(&key);
+            let key = display_path(path);
             if additive && prior.is_some() {
                 continue;
             }
@@ -546,6 +559,7 @@ impl Index {
             if let Some((old_path, old_mtime, old_size)) = &prior
                 && *old_mtime == mtime
                 && *old_size == size
+                && old_path == &key
             {
                 if kind != "Design" {
                     paths.push((kind != "Media", size, old_path.clone()));
@@ -826,7 +840,16 @@ impl Index {
             else {
                 continue;
             };
-            let vector = self.model.lock().unwrap().document(&body)?;
+            let vector = match self.model.lock().unwrap().document(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    crate::append_log(
+                        &self.profile,
+                        &format!("Embedding skipped for passage {id}: {err:#}"),
+                    );
+                    continue;
+                }
+            };
             db.execute(
                     "INSERT OR REPLACE INTO rust_text_vectors SELECT id,? FROM passages WHERE id=? AND body=?",
                     params![encode(&vector), id,body],
@@ -1166,6 +1189,85 @@ fn add_hit(best: &mut HashMap<String, (f32, Match)>, score: f32, hit: Match) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_case_name_and_historical_timestamp_survive_scan() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root)?;
+        let file = root.join("My Report.TXT");
+        fs::write(&file, "rabbit")?;
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(UNIX_EPOCH - Duration::from_secs(86400))?;
+        let index = Index::open(tmp.path().join("profile"))?;
+        let key = index.add_folder(&root)?;
+        crate::process_job(&index, &key, &AtomicBool::new(false))?;
+        let (path, stamp): (String, i64) =
+            index
+                .connect()?
+                .query_row("SELECT path,mtime FROM files", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        assert!(path.ends_with("My Report.TXT"));
+        assert!(stamp < 0);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_legacy_without_rowid_moments_retains_vectors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("library.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE media_moments(path TEXT NOT NULL,kind TEXT NOT NULL,
+            start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,vector BLOB NOT NULL,
+            PRIMARY KEY(path,kind,start_ms)) WITHOUT ROWID;
+            INSERT INTO media_moments VALUES('test','video',1,2,X'ABCD');",
+        )?;
+        drop(db);
+        for _ in 0..2 {
+            let index = Index::open(tmp.path().to_owned())?;
+            let row: (String, String) = index.connect()?.query_row(
+                "SELECT location,hex(vector) FROM media_moments WHERE start_ms=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (String::new(), "ABCD".to_owned()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replace_and_cascade_keep_fts_consistent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("docs");
+        fs::create_dir(&root)?;
+        let index = Index::open(temp.path().join("db"))?;
+        let key = index.add_folder(&root)?;
+        let db = index.connect()?;
+        let path = normalize(&root.join("words.txt"));
+        db.execute(
+            "INSERT INTO files VALUES (?1,?2,'Text',1,1,'')",
+            params![path, key],
+        )?;
+        db.execute(
+            "INSERT INTO passages(path,name,location,body) VALUES(?,'','','oldword')",
+            [&path],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO files VALUES (?1,?2,'Text',2,2,'')",
+            params![path, key],
+        )?;
+        db.execute(
+            "INSERT INTO passages(path,name,location,body) VALUES(?,'','','newword')",
+            [&path],
+        )?;
+        db.execute("INSERT INTO fts(fts,rank) VALUES('integrity-check',1)", [])?;
+        db.execute("DELETE FROM files WHERE root=?", [&key])?;
+        db.execute("INSERT INTO fts(fts,rank) VALUES('integrity-check',1)", [])?;
+        Ok(())
+    }
 
     #[test]
     fn legacy_root_recovers_after_disconnect_without_losing_existing_entries() -> Result<()> {

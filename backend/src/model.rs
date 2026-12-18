@@ -26,7 +26,7 @@ pub struct Model {
 // The host may terminate the provider without running Rust destructors.
 // A non-inherited job handle ties the local runtime to the owning process.
 #[cfg(windows)]
-fn runtime_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+pub(crate) fn runtime_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: fresh job, owned exactly once. The information buffer is live

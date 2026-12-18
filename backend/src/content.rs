@@ -89,7 +89,7 @@ fn bundled_decoder(name: &str) -> Option<PathBuf> {
     file.is_file().then_some(file)
 }
 
-fn process(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Result<Vec<u8>> {
+fn process(closed: &AtomicBool, program: impl AsRef<OsStr>, args: &[&OsStr]) -> Result<Vec<u8>> {
     let program = program.as_ref();
     let tool = program.to_str().and_then(bundled_decoder);
     let mut command = hidden(tool.as_deref().map(Path::as_os_str).unwrap_or(program));
@@ -98,7 +98,60 @@ fn process(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Result<Vec<u8>> {
     {
         command.env("TESSDATA_PREFIX", dir.join("tessdata"));
     }
-    let output = command.args(args).stdin(Stdio::null()).output()?;
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    #[cfg(windows)]
+    let _job = crate::model::runtime_job(&child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let output = std::thread::scope(|scope| -> Result<std::process::Output> {
+        let read = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stdout
+                .by_ref()
+                .take(128 * 1024 * 1024 + 1)
+                .read_to_end(&mut buf)?;
+            Ok::<_, std::io::Error>(buf)
+        });
+        let errors = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stderr.by_ref().take(4096).read_to_end(&mut buf)?;
+            std::io::copy(&mut stderr, &mut std::io::sink())?;
+            Ok::<_, std::io::Error>(buf)
+        });
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None)
+                    if !closed.load(Ordering::Relaxed) && started.elapsed().as_secs() < 120 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(30))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("Decoder cancelled or timed out")
+                }
+            }
+        };
+        let stdout = read.join().unwrap()?;
+        if stdout.len() > 128 * 1024 * 1024 {
+            bail!("Decoder output too large")
+        }
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr: errors.join().unwrap()?,
+        })
+    })?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -110,8 +163,9 @@ fn process(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn probe(path: &Path) -> Result<Probe> {
+fn probe(closed: &AtomicBool, path: &Path) -> Result<Probe> {
     let data = process(
+        closed,
         "ffprobe",
         &[
             OsStr::new("-v"),
@@ -161,7 +215,7 @@ fn input<'a>(path: &'a Path, at: &'a str) -> Vec<&'a OsStr> {
     args
 }
 
-fn jpeg(path: &Path, at: &str, stream: &str) -> Result<Vec<u8>> {
+fn jpeg(closed: &AtomicBool, path: &Path, at: &str, stream: &str) -> Result<Vec<u8>> {
     let mut args = input(path, at);
     args.extend(
         [
@@ -186,7 +240,7 @@ fn jpeg(path: &Path, at: &str, stream: &str) -> Result<Vec<u8>> {
         .into_iter()
         .map(OsStr::new),
     );
-    process("ffmpeg", &args)
+    process(closed, "ffmpeg", &args)
 }
 
 fn wav(pcm: Vec<u8>) -> Vec<u8> {
@@ -220,7 +274,7 @@ pub fn recording(
     video_done: bool,
     mut output: impl FnMut(Sample) -> Result<()>,
 ) -> Result<()> {
-    let info = probe(path)?;
+    let info = probe(closed, path)?;
     let total = duration(info.format.duration.as_deref());
     if !audio_done && let Some(stream) = info.streams.iter().find(|s| s.codec_type == "audio") {
         let extent = total.max(duration(stream.duration.as_deref()));
@@ -249,7 +303,7 @@ pub fn recording(
                 .into_iter()
                 .map(OsStr::new),
             );
-            let pcm = process("ffmpeg", &args)?;
+            let pcm = process(closed, "ffmpeg", &args)?;
             if pcm.is_empty() {
                 break;
             }
@@ -282,7 +336,7 @@ pub fn recording(
         let stream = format!("0:{index}");
         let mut start = after_video.map_or(0, |at| at.saturating_add(VIDEO_STEP));
         while (start == 0 || start < extent) && !closed.load(Ordering::Relaxed) {
-            let data = jpeg(path, &seconds(start), &stream)?;
+            let data = jpeg(closed, path, &seconds(start), &stream)?;
             if data.is_empty() {
                 break;
             }
@@ -452,7 +506,7 @@ pub fn photos(
     let start = after.map_or(0, |n| n.saturating_add(1)) as usize;
     let mut send = |i: usize, location: String, path: &Path| -> Result<()> {
         if i >= start && !closed.load(Ordering::Relaxed) {
-            let bytes = jpeg(path, "", "0:v:0")?;
+            let bytes = jpeg(closed, path, "", "0:v:0")?;
             if !bytes.is_empty() {
                 emit(Sample {
                     kind: "photo",
@@ -466,7 +520,11 @@ pub fn photos(
         Ok(())
     };
     if ext == "pdf" {
-        let raw = process("pdfimages", &[OsStr::new("-list"), path.as_os_str()])?;
+        let raw = process(
+            closed,
+            "pdfimages",
+            &[OsStr::new("-list"), path.as_os_str()],
+        )?;
         let pages = String::from_utf8_lossy(&raw);
         let mut image_pages: Vec<u32> = Vec::new();
         for line in pages.lines().skip(2) {
@@ -491,6 +549,7 @@ pub fn photos(
             let number = page.to_string();
             let prefix = temp.path().join(format!("page-{page}"));
             process(
+                closed,
                 "pdfimages",
                 &[
                     OsStr::new("-f"),
@@ -556,11 +615,16 @@ pub fn photo_candidate(path: &Path) -> bool {
 }
 
 fn words(node: Node<'_, '_>, tags: &[&str]) -> String {
-    node.descendants()
-        .filter(|n| n.is_element() && tags.contains(&n.tag_name().name()))
-        .filter_map(|n| n.text())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for n in node.descendants().filter(Node::is_element) {
+        let name = n.tag_name().name();
+        if tags.contains(&name) {
+            out.push_str(n.text().unwrap_or_default());
+        } else if matches!(name, "p" | "br" | "tab" | "cr") && !out.is_empty() {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 fn chunks(target: &mut Vec<(String, String)>, content: &str, location: &str) {
@@ -584,7 +648,21 @@ fn chunks(target: &mut Vec<(String, String)>, content: &str, location: &str) {
             } else {
                 current.push(' ');
             }
-            current.extend(word.chars().take(900));
+            for c in word.chars() {
+                if current.len() + c.len_utf8() > 900 {
+                    let label = if location.is_empty() {
+                        format!("Line {line_start}")
+                    } else {
+                        location.into()
+                    };
+                    target.push((label, std::mem::take(&mut current)));
+                    if target.len() >= MAX_PASSAGES {
+                        return;
+                    }
+                    line_start = line + 1;
+                }
+                current.push(c);
+            }
         }
     }
     if !current.is_empty() && target.len() < MAX_PASSAGES {
@@ -597,7 +675,7 @@ fn chunks(target: &mut Vec<(String, String)>, content: &str, location: &str) {
     }
 }
 
-fn ocr(path: &Path) -> Result<Vec<u8>> {
+fn ocr(closed: &AtomicBool, path: &Path) -> Result<Vec<u8>> {
     let configured = std::env::var_os("FIELDGLASS_TESSERACT").map(PathBuf::from);
     let installed = PathBuf::from("C:/Program Files/Tesseract-OCR/tesseract.exe");
     let executable = configured
@@ -606,6 +684,7 @@ fn ocr(path: &Path) -> Result<Vec<u8>> {
         .or_else(|| installed.is_file().then_some(installed))
         .unwrap_or_else(|| PathBuf::from("tesseract"));
     process(
+        closed,
         executable,
         &[
             path.as_os_str(),
@@ -624,12 +703,13 @@ pub fn passages(path: &Path, size: u64, closed: &AtomicBool) -> Result<Vec<(Stri
     let mut out = Vec::new();
     if category(&ext) == Some("Image") {
         if !matches!(ext.as_str(), "heic" | "heif" | "avif")
-            && let Ok(text) = ocr(path)
+            && let Ok(text) = ocr(closed, path)
         {
             chunks(&mut out, &String::from_utf8_lossy(&text), "Image text");
         }
     } else if ext == "pdf" {
         let text = process(
+            closed,
             "pdftotext",
             &[
                 OsStr::new("-enc"),
@@ -649,6 +729,7 @@ pub fn passages(path: &Path, size: u64, closed: &AtomicBool) -> Result<Vec<(Stri
             if page.trim().is_empty() {
                 let number = (i + 1).to_string();
                 if process(
+                    closed,
                     "pdftoppm",
                     &[
                         OsStr::new("-f"),
@@ -664,7 +745,7 @@ pub fn passages(path: &Path, size: u64, closed: &AtomicBool) -> Result<Vec<(Stri
                     ],
                 )
                 .is_ok()
-                    && let Ok(raw) = ocr(&prefix.with_extension("png"))
+                    && let Ok(raw) = ocr(closed, &prefix.with_extension("png"))
                 {
                     chunks(&mut out, &String::from_utf8_lossy(&raw), &label);
                 }
@@ -752,4 +833,17 @@ pub fn passages(path: &Path, size: u64, closed: &AtomicBool) -> Result<Vec<(Stri
         chunks(&mut out, &text, "");
     }
     Ok(out)
+}
+
+#[test]
+fn long_unspaced_runs_and_split_office_words_survive() {
+    let input = "\u{65e5}".repeat(1700);
+    let mut output = vec![];
+    chunks(&mut output, &input, "");
+    assert_eq!(
+        output.into_iter().map(|(_, t)| t).collect::<String>(),
+        input
+    );
+    let doc = Document::parse("<doc><p><t>rab</t><t>bit</t></p><p><t>art</t></p></doc>").unwrap();
+    assert_eq!(words(doc.root_element(), &["t"]), "rabbit art");
 }
