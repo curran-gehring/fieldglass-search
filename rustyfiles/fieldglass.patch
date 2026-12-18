@@ -1,0 +1,1677 @@
+diff --git a/crates/rf-app/src/bin/directlook.rs b/crates/rf-app/src/bin/directlook.rs
+index 402de1f..805f90d 100644
+--- a/crates/rf-app/src/bin/directlook.rs
++++ b/crates/rf-app/src/bin/directlook.rs
+@@ -1,4 +1,4 @@
+-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
++#![cfg_attr(windows, windows_subsystem = "windows")]
+ 
+ //! DirectLook: Hızlı Bakış, rustyfiles'tan ayrı süreç.
+ 
+diff --git a/crates/rf-app/src/dock/search.rs b/crates/rf-app/src/dock/search.rs
+index cde1d2e..eec996b 100644
+--- a/crates/rf-app/src/dock/search.rs
++++ b/crates/rf-app/src/dock/search.rs
+@@ -99,9 +99,11 @@ pub fn enter_must_wait(sel: &Selection, rows: &[Entry], files: Files, best_is_fi
+ /// A file the main app found, as a row: the name, and the folder it is in under it.
+ pub fn item_of(h: &crate::search_pipe::Hit) -> Item {
+     Item {
+-        target: Target::Path { path: h.path.clone(), dir: h.dir },
++        target: h.start_ms.map_or_else(|| Target::Path { path: h.path.clone(), dir: h.dir },
++            |start_ms| Target::Moment { path: h.path.clone(), start_ms }),
+         title: crate::quick_search::file_name(&h.path),
+-        detail: h.path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
++        detail: h.start_ms.map_or_else(|| h.path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
++            |ms| crate::quick_search::moment_detail(&h.path, ms)),
+         section: Section::Files,
+         score: h.score,
+     }
+@@ -265,7 +267,7 @@ mod tests {
+ 
+     #[test]
+     fn a_piped_hit_becomes_a_file_row_with_its_folder_under_the_name() {
+-        let h = crate::search_pipe::Hit { score: 640, dir: true, path: r"C:\Users\Özgür\Belgeler\Çalışma".into() };
++        let h = crate::search_pipe::Hit { score: 640, dir: true, start_ms: None, path: r"C:\Users\Özgür\Belgeler\Çalışma".into() };
+         let i = item_of(&h);
+         assert_eq!(i.title, "Çalışma");
+         assert_eq!(i.detail, r"C:\Users\Özgür\Belgeler");
+diff --git a/crates/rf-app/src/dock/start.rs b/crates/rf-app/src/dock/start.rs
+index bc5d72a..884db4a 100644
+--- a/crates/rf-app/src/dock/start.rs
++++ b/crates/rf-app/src/dock/start.rs
+@@ -1202,7 +1202,7 @@ impl StartView {
+                         self.activate_app(AppEntry { id: id.clone(), name: name.clone() }, how, cx);
+                         return;
+                     }
+-                    (Target::Path { path, .. }, How::ShowInFolder) => self.show_app_location(path.clone(), cx),
++                    (Target::Path { path, .. } | Target::Moment { path, .. }, How::ShowInFolder) => self.show_app_location(path.clone(), cx),
+                     (Target::Path { path, dir: true }, How::Open) => {
+                         Self::let_it_come_forward();
+                         super::actions::run_rustyfiles(vec![path.display().to_string()]);
+@@ -1212,6 +1212,11 @@ impl StartView {
+                         Self::open_in_shell(path.clone());
+                         self.finish(cx);
+                     }
++                    (Target::Moment { path, start_ms }, How::Open) => {
++                        Self::let_it_come_forward();
++                        crate::look::ipc::send(crate::look::ipc::Msg::ShowAt(path.clone(), *start_ms), true);
++                        self.finish(cx);
++                    }
+                     (Target::Url { url }, _) => {
+                         Self::open_in_shell(PathBuf::from(url));
+                         self.finish(cx);
+@@ -1910,7 +1915,7 @@ impl StartView {
+                     };
+                     let icon = match &item.target {
+                         Target::App { id, name } => self.app_picture(&AppEntry { id: id.clone(), name: name.clone() }, 28.0, pal, cx),
+-                        Target::Path { path, .. } => self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx),
++                        Target::Path { path, .. } | Target::Moment { path, .. } => self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx),
+                         Target::Url { .. } => Icon::new(L::Globe).size(px(20.)).text_color(secondary).into_any_element(),
+                         Target::Web { .. } => Icon::new(L::Search).size(px(20.)).text_color(secondary).into_any_element(),
+                         Target::Setting { .. } => Icon::new(L::Settings).size(px(20.)).text_color(secondary).into_any_element(),
+@@ -1982,7 +1987,7 @@ impl StartView {
+             self.results_scroll.scroll_to_item(selected_child);
+         }
+         // Ctrl+Enter does something for a file or folder, and for an app that has a program to show; for the rest it is not offered
+-        let can_show = matches!(self.entries.get(self.sel_ix), Some(Entry::Item(Item { target: Target::Path { .. } | Target::App { .. }, .. })));
++        let can_show = matches!(self.entries.get(self.sel_ix), Some(Entry::Item(Item { target: Target::Path { .. } | Target::Moment { .. } | Target::App { .. }, .. })));
+         let note = search::note(self.files_state).map(|n| match n {
+             Note::IndexBuilding => t!("Dosya dizini hazırlanıyor: bazı dosyalar henüz çıkmayabilir"),
+             Note::IndexOff => t!("Dosya araması kapalı: Ayarlar'da ad dizinini açın"),
+diff --git a/crates/rf-app/src/dock/start_pane.rs b/crates/rf-app/src/dock/start_pane.rs
+index c1e3ced..13d0b46 100644
+--- a/crates/rf-app/src/dock/start_pane.rs
++++ b/crates/rf-app/src/dock/start_pane.rs
+@@ -103,7 +103,7 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
+             Target::App { .. } => Kind::App,
+             Target::Path { dir: true, .. } => Kind::Folder,
+             Target::Path { path, .. } if path.extension().is_some_and(|e| pane::is_program_ext(&e.to_string_lossy().to_lowercase())) => Kind::Program,
+-            Target::Path { .. } => Kind::File,
++            Target::Path { .. } | Target::Moment { .. } => Kind::File,
+             Target::Url { .. } => Kind::Link,
+             Target::Web { .. } => Kind::Web,
+             Target::RecycleBin => Kind::Folder,
+@@ -389,6 +389,7 @@ impl StartView {
+                     sub.extend(self.detail.version.clone());
+                     (item.title.clone().into(), picture, Some(sub.join(" · ")))
+                 }
++                Target::Moment { .. } => (item.title.clone().into(), glyph(L::File), Some(item.detail.clone())),
+                 Target::Url { url } => (item.title.clone().into(), glyph(L::Globe), Some(url.clone())),
+                 Target::Web { query } => (
+                     format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
+diff --git a/crates/rf-app/src/fieldglass_search.rs b/crates/rf-app/src/fieldglass_search.rs
+new file mode 100644
+index 0000000..ff4fd43
+--- /dev/null
++++ b/crates/rf-app/src/fieldglass_search.rs
+@@ -0,0 +1,190 @@
++//! Optional local search provider. The child lives with rustyfiles and speaks JSON over stdio.
++
++use std::io::{self, BufRead, BufReader, Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
++use std::sync::OnceLock;
++use std::sync::mpsc::{self, SyncSender};
++use std::time::{Duration, Instant};
++
++use serde::{Deserialize, Serialize};
++
++#[derive(Serialize)]
++struct Request {
++    directory: PathBuf,
++    query: String,
++    batches: bool,
++}
++
++#[derive(Deserialize)]
++struct Response {
++    matches: Vec<Hit>,
++    indexing: bool,
++    #[serde(default)]
++    more: bool,
++}
++
++#[derive(Clone, Deserialize)]
++pub(crate) struct Hit {
++    pub path: PathBuf,
++    pub start_ms: Option<u64>,
++    pub reason: String,
++    pub location: String,
++}
++
++struct Provider {
++    child: Child,
++    input: ChildStdin,
++    output: BufReader<ChildStdout>,
++}
++
++impl Provider {
++    fn start() -> io::Result<Self> {
++        let mut command = command().ok_or(io::ErrorKind::NotFound)?;
++        command.arg("--stdio")
++            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
++        let mut child = command.spawn()?;
++        let input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
++        let output = BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
++        Ok(Self { child, input, output })
++    }
++
++    fn query(&mut self, request: &Request, reply: &mpsc::Sender<Option<Response>>) -> io::Result<()> {
++        serde_json::to_writer(&mut self.input, request)?;
++        writeln!(self.input)?;
++        self.input.flush()?;
++        loop {
++            let mut line = String::new();
++            let size = (&mut self.output).take(16 * 1024 * 1024).read_line(&mut line)?;
++            if size == 0 || !line.ends_with('\n') {
++                return Err(io::ErrorKind::InvalidData.into());
++            }
++            let page: Response = serde_json::from_str(&line)?;
++            let more = page.more;
++            // Drain all pages even when the UI has moved on to a different query.
++            let _ = reply.send(Some(page));
++            if !more { return Ok(()); }
++        }
++    }
++}
++
++pub(crate) fn command() -> Option<Command> {
++    let mut command = Command::new(std::env::var_os("RUSTYFILES_FIELDGLASS_PROVIDER")?);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
++    }
++    Some(command)
++}
++
++impl Drop for Provider {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++type Work = (Request, mpsc::Sender<Option<Response>>);
++static WORKER: OnceLock<SyncSender<Work>> = OnceLock::new();
++
++fn worker() -> &'static SyncSender<Work> {
++    WORKER.get_or_init(|| {
++        let (tx, rx) = mpsc::sync_channel::<Work>(2);
++        std::thread::spawn(move || {
++            let mut provider = None;
++            for (request, reply) in rx {
++                if provider.is_none() {
++                    provider = Provider::start().ok();
++                }
++                let response = provider.as_mut().and_then(|p| p.query(&request, &reply).ok());
++                if response.is_none() {
++                    provider = None;
++                    let _ = reply.send(None);
++                }
++            }
++        });
++        tx
++    })
++}
++
++pub(crate) fn enabled(query: &str) -> bool {
++    std::env::var_os("RUSTYFILES_FIELDGLASS_PROVIDER").is_some() && eligible(query)
++}
++
++fn eligible(query: &str) -> bool {
++    !query.trim().is_empty() && !query.contains(['*', '?']) &&
++        !query.split_whitespace().any(|word| {
++            word.split_once(':').is_some_and(|(field, _)| !field.is_empty() && field.chars().all(char::is_alphabetic))
++        })
++}
++
++fn normalized(path: &Path) -> PathBuf {
++    let path = path.to_string_lossy();
++    PathBuf::from(if cfg!(windows) { path.replace('/', "\\").to_lowercase() } else { path.into_owned() })
++}
++
++pub(crate) fn key(path: &Path) -> PathBuf {
++    normalized(path)
++}
++
++fn in_scope(path: &Path, directory: &Path) -> bool {
++    path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir) &&
++        (directory.as_os_str().is_empty() || normalized(path).starts_with(normalized(directory)))
++}
++
++pub(crate) fn search(directory: &Path, query: &str, cancelled: impl Fn() -> bool, mut emit: impl FnMut(Vec<Hit>)) {
++    let deadline = Instant::now() + Duration::from_secs(35);
++    let mut sent = std::collections::HashSet::new();
++    while Instant::now() < deadline && !cancelled() {
++        let (tx, rx) = mpsc::channel();
++        let request = Request { directory: directory.to_path_buf(), query: query.to_string(), batches: true };
++        if worker().try_send((request, tx)).is_err() {
++            std::thread::sleep(Duration::from_millis(250));
++            continue;
++        }
++        loop {
++            if cancelled() || Instant::now() >= deadline {
++                return;
++            }
++            let response = match rx.recv_timeout(Duration::from_millis(250)) {
++                Ok(Some(response)) => response,
++                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
++                Err(mpsc::RecvTimeoutError::Timeout) => continue,
++            };
++            let matches: Vec<_> = response.matches.into_iter().filter(|h|
++                in_scope(&h.path, directory) && sent.insert(key(&h.path))).collect();
++            if !matches.is_empty() { emit(matches); }
++            if !response.more {
++                if !response.indexing { return; }
++                break;
++            }
++        }
++        for _ in 0..8 {
++            if cancelled() {
++                return;
++            }
++            std::thread::sleep(Duration::from_millis(250));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn structured_native_searches_keep_their_original_meaning() {
++        assert!(eligible("a rabbit curled up in a basket"));
++        assert!(!eligible("name:rabbit"));
++        assert!(!eligible("*.pdf"));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn results_must_be_inside_the_active_folder() {
++        assert!(in_scope(Path::new(r"C:\Pictures\rabbit.png"), Path::new(r"c:\pictures")));
++        assert!(!in_scope(Path::new(r"C:\Pictures Backup\rabbit.png"), Path::new(r"C:\Pictures")));
++        assert!(!in_scope(Path::new(r"C:\Pictures\..\rabbit.png"), Path::new(r"C:\Pictures")));
++    }
++}
+diff --git a/crates/rf-app/src/fieldglass_settings.rs b/crates/rf-app/src/fieldglass_settings.rs
+new file mode 100644
+index 0000000..cf3d8a3
+--- /dev/null
++++ b/crates/rf-app/src/fieldglass_settings.rs
+@@ -0,0 +1,224 @@
++//! Fieldglass index controls inside rustyfiles' native Search settings.
++
++use std::path::PathBuf;
++use std::time::{Duration, Instant};
++
++use gpui_kit::assets::IconName as L;
++use gpui_kit::*;
++use serde::Deserialize;
++
++use crate::settings_view::{button, card, section};
++use crate::theme::Palette;
++use crate::t;
++
++#[derive(Clone, Deserialize)]
++struct Folder {
++    path: String,
++    files: i64,
++    photos: i64,
++    recording_moments: i64,
++    live_updates: Option<String>,
++    #[serde(default)]
++    pending_changes: i64,
++    retry_at: Option<i64>,
++}
++
++#[derive(Clone, Deserialize)]
++struct Status {
++    folders: Vec<Folder>,
++    index_bytes: u64,
++    model_bytes: u64,
++    last_job: String,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++struct Progress {
++    unit: &'static str,
++    done: u64,
++    total: u64,
++}
++
++impl Progress {
++    fn parse(message: &str) -> Option<Self> {
++        // The file counter is one-based and names the file currently being checked.
++        let (counts, unit) = if let Some(files) = message.strip_prefix("Checking ") {
++            (files.strip_suffix(" files")?, "files")
++        } else {
++            (message.strip_prefix("Indexed ")?.strip_suffix(" passages")?, "passages")
++        };
++        let (position, total) = counts.split_once(" of ")?;
++        let position = position.parse::<u64>().ok()?;
++        let total = total.parse::<u64>().ok()?;
++        let done = if unit == "files" { position.checked_sub(1)? } else { position };
++        (total > 0 && position <= total).then_some(Self { unit, done, total })
++    }
++}
++
++struct Timing {
++    first: Progress,
++    since: Instant,
++}
++
++impl Timing {
++    fn estimate(&self, progress: Progress) -> Option<String> {
++        let elapsed = self.since.elapsed().as_secs_f64();
++        let completed = progress.done.checked_sub(self.first.done)?;
++        if completed < 5 || elapsed < 10.0 || progress.done == progress.total {
++            return None;
++        }
++        let minutes = (elapsed * (progress.total - progress.done) as f64 / completed as f64 / 60.).ceil() as u64;
++        Some(if minutes >= 60 {
++            format!("About {} h {} min left in this step", minutes / 60, minutes % 60)
++        } else {
++            format!("About {minutes} min left in this step")
++        })
++    }
++}
++
++#[derive(Default)]
++struct State {
++    status: Option<Status>,
++    timing: Option<Timing>,
++    refreshed: Option<Instant>,
++    refreshing: bool,
++    action_error: Option<String>,
++    status_error: Option<String>,
++}
++impl Global for State {}
++
++fn backend(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
++    let Some(mut command) = crate::fieldglass_search::command() else {
++        return Err(t!("Fieldglass başlatılamadı.").into());
++    };
++    let output = command.args(args).output().map_err(|e| e.to_string())?;
++    if !output.status.success() {
++        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
++        return Err(if error.is_empty() { t!("Fieldglass isteği başarısız oldu.").into() } else { error });
++    }
++    Ok(output.stdout)
++}
++
++fn refresh(cx: &mut App) {
++    let state = cx.default_global::<State>();
++    if state.refreshing || state.refreshed.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
++        return;
++    }
++    state.refreshing = true;
++    cx.spawn(async move |cx| {
++        let status = cx.background_executor().spawn(async {
++            let bytes = backend(&[std::ffi::OsStr::new("--status")])?;
++            serde_json::from_slice::<Status>(&bytes).map_err(|e| e.to_string())
++        }).await;
++        let _ = cx.update(|cx| {
++            let state = cx.default_global::<State>();
++            state.refreshed = Some(Instant::now());
++            state.refreshing = false;
++            match status {
++                Ok(status) => {
++                    let previous = state.status.as_ref().and_then(|s| Progress::parse(&s.last_job));
++                    let current = Progress::parse(&status.last_job);
++                    if !matches!((previous, current), (Some(a), Some(b)) if a.unit == b.unit && a.total == b.total && a.done <= b.done) {
++                        state.timing = current.map(|first| Timing { first, since: Instant::now() });
++                    }
++                    state.status = Some(status);
++                    state.status_error = None;
++                }
++                Err(error) => state.status_error = Some(error),
++            }
++            cx.refresh_windows();
++        });
++        cx.background_executor().timer(Duration::from_millis(2100)).await;
++        let _ = cx.update(|cx| cx.refresh_windows());
++    }).detach();
++}
++
++fn apply_action(cx: &mut App, flag: &'static str, path: PathBuf) {
++    cx.spawn(async move |cx| {
++        let result = cx.background_executor().spawn(async move {
++            backend(&[std::ffi::OsStr::new(flag), path.as_os_str()])
++        }).await;
++        let _ = cx.update(|cx| {
++            let state = cx.default_global::<State>();
++            state.action_error = result.err();
++            state.refreshed = None;
++            cx.refresh_windows();
++        });
++    }).detach();
++}
++
++fn pick_folder(cx: &mut App) {
++    let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
++    rf_win::sta::run(move |owner| {
++        let _ = tx.send(rf_win::dialogs::pick(owner, t!("Dizine eklenecek klasörü seçin"), rf_win::dialogs::Pick::Folder));
++    });
++    cx.spawn(async move |cx| {
++        if let Ok(Some(path)) = rx.await {
++            let _ = cx.update(|cx| apply_action(cx, "--add-folder", path));
++        }
++    }).detach();
++}
++
++fn remove_folder(path: PathBuf, window: &mut Window, cx: &mut App) {
++    use crate::prompt::{Button, Kind};
++    let note = format!("{}\n\n{}", path.display(), t!("Klasör ve özgün dosyalar yerinde kalır."));
++    crate::prompt::show(
++        t!("Dizinden çıkar"),
++        Some(note),
++        None,
++        vec![Button::cancel(), Button::new(t!("Dizinden çıkar"), Kind::Danger, move |_, _, cx| {
++            apply_action(cx, "--remove-folder", path.clone());
++            Ok(())
++        })],
++        window, cx,
++    );
++}
++
++fn format_bytes(bytes: u64) -> String {
++    format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
++}
++
++pub(crate) fn cards(palette: &Palette, cx: &mut App) -> Vec<AnyElement> {
++    if std::env::var_os("RUSTYFILES_FIELDGLASS_PROVIDER").is_none() {
++        return Vec::new();
++    }
++    refresh(cx);
++    let state = cx.default_global::<State>();
++    let mut cards = vec![
++        section(palette, "Fieldglass Index"),
++        card(palette, L::FolderSearch, t!("Dizinlenen klasörler"),
++            Some(t!("İçerik araması yalnız seçtiğiniz klasörlerde çalışır.")),
++            button("fieldglass-add", palette, t!("Klasör ekle…"), |_, cx| pick_folder(cx))),
++    ];
++    if let Some(error) = state.action_error.as_ref().or(state.status_error.as_ref()) {
++        cards.push(div().text_sm().text_color(palette.danger).child(error.clone()).into_any_element());
++    }
++    let Some(status) = &state.status else { return cards };
++    let disk = format!("{}: {} · {}: {}", t!("Dizin"), format_bytes(status.index_bytes),
++        t!("Modeller ve çalışma zamanı"),format_bytes(status.model_bytes));
++    let mut job = div().text_sm().text_color(palette.text_secondary);
++    if let Some(progress) = Progress::parse(&status.last_job) {
++        let fraction = progress.done as f32 / progress.total as f32;
++        let percent = (fraction * 100.).floor() as u32;
++        job = job.flex().flex_col().gap_1().w(px(258.))
++            .child(div().flex().gap_2().justify_between().child(status.last_job.clone()).child(format!("{percent}%")))
++            .child(div().w_full().h(px(4.)).rounded_full().bg(palette.pressed)
++                .child(div().h_full().rounded_full().bg(palette.accent).w(relative(fraction))));
++        if let Some(estimate) = state.timing.as_ref().and_then(|t| t.estimate(progress)) {
++            job = job.child(div().text_xs().child(estimate));
++        }
++    } else {
++        job = job.child(status.last_job.clone());
++    }
++    cards.push(card(palette, L::HardDrive, t!("Disk kullanımı"), Some(&disk), job.into_any_element()));
++    for (i, folder) in status.folders.iter().enumerate() {
++        let path = PathBuf::from(&folder.path);
++        let mut count = format!("{} {} · {} {} · {} {}", folder.files,t!("dosya"),folder.photos,t!("fotoğraf"),
++            folder.recording_moments,t!("kayıt anı"));
++        if let Some(mode) = &folder.live_updates { count.push_str(&format!(" · {mode}")); }
++        if folder.pending_changes > 0 { count.push_str(&format!(" · {} pending", folder.pending_changes)); }
++        if folder.retry_at.is_some() { count.push_str(" · Retry scheduled"); }
++        cards.push(card(palette, L::Folder, &folder.path, Some(&count),
++            button(("fieldglass-remove", i),palette,t!("Dizinden çıkar…"),move |window,cx| remove_folder(path.clone(),window,cx))));
++    }
++    cards
++}
+diff --git a/crates/rf-app/src/folder_view.rs b/crates/rf-app/src/folder_view.rs
+index df964cc..2d65fff 100644
+--- a/crates/rf-app/src/folder_view.rs
++++ b/crates/rf-app/src/folder_view.rs
+@@ -1382,6 +1382,8 @@ enum Msg {
+     View(View),
+     /// Search hits: entries plus their parent folders.
+     Hits(Vec<Entry>, Vec<Arc<std::path::Path>>),
++    Semantic(Vec<(Entry, Arc<Path>, crate::fieldglass_search::Hit)>),
++    SemanticDone,
+     /// Shell folder items (a phone, Network…): entries plus what the shell knows about each.
+     Shell(Vec<Entry>, Vec<rf_win::shellfolder::ShellChild>),
+     /// The last list of a slow shell folder (Network), shown while it is listed again: items the new listing does not find go once it
+@@ -1410,6 +1412,7 @@ pub(crate) enum SearchStage {
+     WindowsSilent,
+     /// The disk is walked (no index covers the folder).
+     Walk,
++    Fieldglass,
+ }
+ 
+ impl SearchStage {
+@@ -1419,6 +1422,7 @@ impl SearchStage {
+             SearchStage::Windows => crate::t!("Windows Search'e soruluyor…"),
+             SearchStage::WindowsSilent => crate::t!("Windows Search cevap vermedi, disk taranıyor…"),
+             SearchStage::Walk => crate::t!("Disk taranıyor…"),
++            SearchStage::Fieldglass => crate::t!("Dosya içeriği aranıyor…"),
+         }
+     }
+ }
+@@ -1691,6 +1695,10 @@ pub struct FolderView {
+     pub(crate) entries: Vec<Entry>,
+     /// Search mode only: parent folder of each entry (aligned with `entries`).
+     parents: Vec<Arc<std::path::Path>>,
++    semantic_hits: HashMap<PathBuf, crate::fieldglass_search::Hit>,
++    search_rows: Option<HashMap<PathBuf, usize>>,
++    semantic_pending: bool,
++    native_search_done: bool,
+     /// Tag view only: the paths the open tag listing was made from, so a tag change elsewhere reloads it (tail of PR #470).
+     tag_paths: Vec<PathBuf>,
+     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
+@@ -2208,6 +2216,10 @@ impl FolderView {
+             grouped_at: 0,
+             cloud_cache: Default::default(),
+             parents: Vec::new(),
++            semantic_hits: HashMap::new(),
++            search_rows: None,
++            semantic_pending: false,
++            native_search_done: false,
+             tag_paths: Vec::new(),
+             shell_items: Vec::new(),
+             shell_kept: std::collections::HashSet::new(),
+@@ -2542,6 +2554,11 @@ impl FolderView {
+         self.load(cx);
+     }
+ 
++    pub(crate) fn replace_address_search(&mut self, to: Location, cx: &mut Context<Self>) {
++        self.history.replace_current(to);
++        self.load(cx);
++    }
++
+     pub fn back(&mut self, cx: &mut Context<Self>) {
+         // in Settings a sub-page goes back to its category's cards first (the tab's history has one place for all of Settings)
+         if *self.location() == Location::Settings && crate::settings_view::go_up(cx) {
+@@ -3622,6 +3639,10 @@ impl FolderView {
+             self.grouped_at = 0;
+             self.photo_aspects.clear();
+             self.parents.clear();
++            self.semantic_hits.clear();
++            self.search_rows = None;
++            self.semantic_pending = false;
++            self.native_search_done = false;
+             self.shell_items.clear();
+             self.shell_kept.clear();
+             self.shell_title = None;
+@@ -3886,6 +3907,20 @@ impl FolderView {
+             let include_hidden = self.filter.show_hidden;
+             let use_index = cx.global::<crate::settings::Settings>().search_index;
+             let max_results = cx.global::<crate::settings::Settings>().search_max_results.max(1);
++            if !soft && !self.picking && crate::fieldglass_search::enabled(&query) {
++                self.search_rows = Some(HashMap::new());
++                self.semantic_pending = true;
++                let (root, query, cancel, tx) = (root.clone(), query.clone(), cancel.clone(), tx.clone());
++                if std::thread::Builder::new().name("rf-fieldglass".into()).spawn(move || {
++                    crate::fieldglass_search::search(&root, &query, || cancel.load(Ordering::Relaxed), |hits| {
++                        let hits = hits.into_iter().filter_map(|hit| semantic_hit(hit, include_hidden)).collect();
++                        let _ = tx.unbounded_send(Msg::Semantic(hits));
++                    });
++                    let _ = tx.unbounded_send(Msg::SemanticDone);
++                }).is_err() {
++                    self.semantic_pending = false;
++                }
++            }
+             // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
+             let tag_paths: Option<Vec<PathBuf>> = {
+                 let lower = rf_core::entry::fold_case(&query);
+@@ -4166,9 +4201,51 @@ impl FolderView {
+                     self.entries_gen += 1;
+                 }
+                 Msg::Hits(es, ps) => {
+-                    self.entries.extend(es);
++                    if let Some(rows) = &mut self.search_rows {
++                        for (entry, parent) in es.into_iter().zip(ps) {
++                            let path = crate::fieldglass_search::key(&parent.join(entry.name.as_ref()));
++                            if rows.contains_key(&path) {
++                                continue;
++                            }
++                            rows.insert(path, self.entries.len());
++                            self.entries.push(entry);
++                            self.parents.push(parent);
++                        }
++                    } else {
++                        self.entries.extend(es);
++                        self.parents.extend(ps);
++                    }
+                     self.entries_gen += 1;
+-                    self.parents.extend(ps);
++                }
++                Msg::Semantic(hits) => {
++                    let Some(rows) = &mut self.search_rows else { continue };
++                    for (mut entry, parent, hit) in hits {
++                        let key = crate::fieldglass_search::key(&hit.path);
++                        let label = if hit.location.is_empty() {
++                            format!("{} · {}", entry.name, hit.reason)
++                        } else {
++                            format!("{} · {}", entry.name, hit.location)
++                        };
++                        entry.label = Some(Arc::from(label));
++                        if let Some(&row) = rows.get(&key) {
++                            if let Some(existing) = self.entries.get_mut(row) {
++                                existing.label = entry.label;
++                            }
++                        } else {
++                            rows.insert(key.clone(), self.entries.len());
++                            self.entries.push(entry);
++                            self.parents.push(parent);
++                        }
++                        self.semantic_hits.insert(key, hit);
++                    }
++                    self.entries_gen += 1;
++                }
++                Msg::SemanticDone => {
++                    self.semantic_pending = false;
++                    if self.native_search_done {
++                        self.loading = false;
++                        self.search_stage = None;
++                    }
+                 }
+                 Msg::Shell(es, items) => {
+                     for (e, item) in es.into_iter().zip(items) {
+@@ -4193,7 +4270,8 @@ impl FolderView {
+                 Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
+                 Msg::Done(r) => {
+                     done = true;
+-                    self.loading = false;
++                    self.native_search_done = true;
++                    self.loading = self.semantic_pending;
+                     // (grouped by tag: the new listing's folders' Windows tags, issue 655)
+                     self.read_windows_tags(cx);
+                     // what the kept list showed and the new listing did not find is gone now (not when the listing failed or stopped)
+@@ -4207,7 +4285,7 @@ impl FolderView {
+                         self.entries_gen += 1;
+                     }
+                     self.measure_all_for_size_sort(cx);
+-                    self.search_stage = None;
++                    self.search_stage = self.semantic_pending.then_some(SearchStage::Fieldglass);
+                     self.apply_adaptive();
+                     self.load_ms = Some(self.load_started.elapsed().as_millis());
+                     if trace_live() {
+@@ -4415,7 +4493,7 @@ impl FolderView {
+                         p.extend(b)
+                     }
+                 }
+-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
++                Msg::Hits(..) | Msg::Semantic(..) | Msg::SemanticDone | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
+                     // The folder we are showing was deleted/renamed away: step up.
+                     self.soft_pending = None;
+@@ -8807,6 +8885,13 @@ impl FolderView {
+         }
+         let Some(path) = self.path_of(ei) else { return };
+         let e = &self.entries[ei as usize];
++        if !self.picking
++            && let Some(start) = self.semantic_hits.get(&crate::fieldglass_search::key(&path)).and_then(|hit| hit.start_ms)
++        {
++            rf_win::look::win::allow_any_foreground();
++            crate::look::ipc::send(crate::look::ipc::Msg::ShowAt(path, start), true);
++            return;
++        }
+         // a later part of a split archive opens the whole archive, from its first part when that is listed here too
+         let first = crate::archive_view::first_part(&path)
+             .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));
+@@ -13913,6 +13998,27 @@ fn tagged_hit(
+     (entry, parent.unwrap_or(path).into())
+ }
+ 
++fn semantic_hit(hit: crate::fieldglass_search::Hit, include_hidden: bool) -> Option<(Entry, Arc<Path>, crate::fieldglass_search::Hit)> {
++    let metadata = std::fs::symlink_metadata(&hit.path).ok()?;
++    if !metadata.is_file() {
++        return None;
++    }
++    #[cfg(windows)]
++    let (modified, created, attrs) = {
++        use std::os::windows::fs::MetadataExt;
++        (format::filetime_to_unix_ms(metadata.last_write_time()), format::filetime_to_unix_ms(metadata.creation_time()), metadata.file_attributes())
++    };
++    #[cfg(not(windows))]
++    let (modified, created, attrs) = {
++        let ms = |t: std::io::Result<std::time::SystemTime>| {
++            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
++        };
++        (ms(metadata.modified()), ms(metadata.created()), 0u32)
++    };
++    let (entry, parent) = tagged_hit(&hit.path, rf_core::EntryKind::File, metadata.len(), modified, created, attrs);
++    (include_hidden || !entry.is_hidden()).then_some((entry, parent, hit))
++}
++
+ #[cfg(test)]
+ mod tagged_hit_tests {
+     use super::{Path, tagged_hit};
+diff --git a/crates/rf-app/src/i18n_en.rs b/crates/rf-app/src/i18n_en.rs
+index a316153..dc02ac7 100644
+--- a/crates/rf-app/src/i18n_en.rs
++++ b/crates/rf-app/src/i18n_en.rs
+@@ -164,6 +164,7 @@ pub const EN: &[(&str, &str)] = &[
+     ("Dosya", "File"),
+     ("Uygulama", "Application"),
+     ("Kısayol", "Shortcut"),
++    ("USB kısayolu", "USB shortcut"),
+     ("Arşiv", "Archive"),
+     ("Sıkıştırılmış arşiv", "Compressed archive"),
+     ("Hızlı dosya yöneticisi", "Fast file manager"),
+@@ -317,6 +318,7 @@ pub const EN: &[(&str, &str)] = &[
+     ("Geri dönüşüm kutusundan geri yükleniyor:", "Restoring from Recycle Bin:"),
+     ("öğeler geri dönüşüm kutusunda bulunamadı", "items were not found in the Recycle Bin"),
+     ("Yol girin", "Enter a path"),
++    ("Yol girin veya her yerde arayın", "Enter a path or search everywhere"),
+     ("Yeni sekme\tCtrl+T", "New tab\tCtrl+T"),
+     ("Sekmeyi çoğalt", "Duplicate tab"),
+     ("Diğer sekmeleri kapat", "Close other tabs"),
+@@ -1546,6 +1548,19 @@ pub const EN: &[(&str, &str)] = &[
+     ("Windows Search'e soruluyor…", "Asking Windows Search…"),
+     ("Windows Search cevap vermedi, disk taranıyor…", "Windows Search did not answer, scanning the disk…"),
+     ("Disk taranıyor…", "Scanning the disk…"),
++    ("Dosya içeriği aranıyor…", "Searching file contents…"),
++    ("Fieldglass başlatılamadı.", "Fieldglass could not start."),
++    ("Fieldglass isteği başarısız oldu.", "Fieldglass could not complete the request."),
++    ("Dizine eklenecek klasörü seçin", "Choose a folder to index"),
++    ("Klasör ve özgün dosyalar yerinde kalır.", "The folder and its original files stay in place."),
++    ("Dizinden çıkar", "Remove from index"),
++    ("Dizinlenen klasörler", "Indexed folders"),
++    ("Dizin", "Index"),
++    ("fotoğraf", "photos"),
++    ("İçerik araması yalnız seçtiğiniz klasörlerde çalışır.", "Content search covers the folders you choose."),
++    ("Modeller ve çalışma zamanı", "Models and runtime"),
++    ("kayıt anı", "recording moments"),
++    ("Dizinden çıkar…", "Remove from index…"),
+     ("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri Windows'un biçiminde; Sistem: her zaman Windows'un tarih ve saat biçimi; Evrensel: 2026-11-05 13:45", "Application: recent times as \"5 min ago\", older ones in Windows' format; System: always Windows' date and time format; Universal: 2026-11-05 13:45"),
+     ("Oturum", "Session"),
+     ("Oturumu kaydet", "Save session"),
+diff --git a/crates/rf-app/src/lib.rs b/crates/rf-app/src/lib.rs
+index c3b7fa8..a63eae5 100644
+--- a/crates/rf-app/src/lib.rs
++++ b/crates/rf-app/src/lib.rs
+@@ -89,6 +89,8 @@ mod i18n;
+ mod i18n_en;
+ mod folder_history;
+ mod folder_view;
++mod fieldglass_search;
++mod fieldglass_settings;
+ mod icons;
+ mod icon_theme;
+ mod keymap_editor;
+diff --git a/crates/rf-app/src/look/app.rs b/crates/rf-app/src/look/app.rs
+index 4e5c83f..6017ccf 100644
+--- a/crates/rf-app/src/look/app.rs
++++ b/crates/rf-app/src/look/app.rs
+@@ -129,6 +129,7 @@ fn sync_tray(cx: &App) {
+ fn handle(msg: Msg, cx: &mut App) {
+     match msg {
+         Msg::Show(p, o) => LookManager::show(p, o, cx),
++        Msg::ShowAt(p, ms) => LookManager::show_at(p, ms, cx),
+         Msg::Toggle(p) => {
+             if LookManager::is_visible(cx) {
+                 LookManager::close(cx);
+diff --git a/crates/rf-app/src/look/ipc.rs b/crates/rf-app/src/look/ipc.rs
+index 359e4d5..7d1150b 100644
+--- a/crates/rf-app/src/look/ipc.rs
++++ b/crates/rf-app/src/look/ipc.rs
+@@ -27,6 +27,7 @@ const PAIR: char = '\u{1F}';
+ pub enum Msg {
+     /// Göster (komut satırı `--look`).
+     Show(PathBuf, ShowOpts),
++    ShowAt(PathBuf, u64),
+     /// Açıksa kapat, değilse göster (rustyfiles'ta Boşluk).
+     Toggle(PathBuf),
+     /// Seçim değişti: açıksa bu dosyaya geç, değilse bir şey yapma.
+@@ -50,6 +51,7 @@ impl Msg {
+         let opts = |o: &ShowOpts| [(o.topmost, "top"), (o.pin, "pin")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect::<Vec<_>>().join(",");
+         match self {
+             Msg::Show(p, o) => format!("{PREFIX}show|{}|{}", opts(o), p.display()),
++            Msg::ShowAt(p, ms) => format!("{PREFIX}show-at|{ms}|{}", p.display()),
+             Msg::Toggle(p) => format!("{PREFIX}toggle|{}", p.display()),
+             Msg::Follow(p) => format!("{PREFIX}follow|{}", p.display()),
+             // (U+001F, which no Windows path holds, parts the two)
+@@ -82,6 +84,10 @@ impl Msg {
+                 }
+                 Msg::Show(PathBuf::from(path), o)
+             }
++            "show-at" => {
++                let (ms, path) = arg.split_once('|')?;
++                Msg::ShowAt(PathBuf::from(path), ms.parse().ok()?)
++            }
+             "toggle" => Msg::Toggle(PathBuf::from(arg)),
+             "follow" => Msg::Follow(PathBuf::from(arg)),
+             "compare" => {
+@@ -179,6 +185,7 @@ mod tests {
+         let p = PathBuf::from(r"C:\a b\ş|x.mp4");
+         for m in [
+             Msg::Show(p.clone(), ShowOpts { topmost: true, pin: false }),
++            Msg::ShowAt(p.clone(), 12_000),
+             Msg::Toggle(p.clone()),
+             Msg::Follow(p.clone()),
+             Msg::Compare(p.clone(), PathBuf::from(r"D:\yedek\ş|x.mp4")),
+diff --git a/crates/rf-app/src/look/mod.rs b/crates/rf-app/src/look/mod.rs
+index cbf8fff..3a3ab33 100644
+--- a/crates/rf-app/src/look/mod.rs
++++ b/crates/rf-app/src/look/mod.rs
+@@ -126,18 +126,24 @@ impl LookManager {
+         {
+             return;
+         }
+-        Self::open(path, opts, None, cx);
++        Self::open(path, opts, None, None, cx);
+         if opts.pin {
+             Self::pin_current(cx);
+         }
+     }
+ 
++    pub fn show_at(path: PathBuf, ms: u64, cx: &mut App) {
++        trace::start();
++        Self::close(cx);
++        Self::open(native(path), ShowOpts::default(), None, Some(ms), cx);
++    }
++
+     /// `other`: a second file, compared with `path` (see [`LookManager::compare`]).
+-    fn open(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, cx: &mut App) {
++    fn open(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, start_ms: Option<u64>, cx: &mut App) {
+         let s = cx.global::<LookSettings>().clone();
+         let work = rect(rf_win::look::win::work_area_at_cursor());
+         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
+-        let slow = other.is_none() && rf_win::drives::slow_to_read(&path);
++        let slow = other.is_none() && (start_ms.is_some() || rf_win::drives::slow_to_read(&path));
+         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = match &other {
+             Some(o) => viewers::compare::open(&path, o, cx),
+             None if slow => (Box::new(window::Opening), window::Opening::prepared(&path)),
+@@ -160,7 +166,7 @@ impl LookManager {
+             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui_kit::size(px(r.w), px(r.h)) })),
+             window_min_size: Some(gpui_kit::size(px(320.), px(180.))),
+             window_background: backdrop(&s),
+-            focus: s.look_focus_on_open,
++            focus: start_ms.is_some() || s.look_focus_on_open,
+             ..TitleBar::window_options()
+         };
+         // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
+@@ -194,7 +200,7 @@ impl LookManager {
+                 Self::global(cx).active = Some(h);
+                 Self::report_windows(cx);
+                 if slow {
+-                    let _ = h.update(cx, |v, window, cx| v.load_in_background(true, window, cx));
++                    let _ = h.update(cx, |v, window, cx| v.load_in_background_at(true, start_ms, window, cx));
+                 }
+             }
+             Err(e) => log::error!("look window: {e:#}"),
+@@ -216,7 +222,7 @@ impl LookManager {
+         {
+             return;
+         }
+-        Self::open(left, ShowOpts::default(), Some(right), cx);
++        Self::open(left, ShowOpts::default(), Some(right), None, cx);
+     }
+ 
+     pub fn close(cx: &mut App) {
+diff --git a/crates/rf-app/src/look/viewer.rs b/crates/rf-app/src/look/viewer.rs
+index ac1ace1..950b4cb 100644
+--- a/crates/rf-app/src/look/viewer.rs
++++ b/crates/rf-app/src/look/viewer.rs
+@@ -123,6 +123,7 @@ pub trait Viewer: 'static {
+         None
+     }
+     fn take_loaded(&mut self, _loaded: Loaded) {}
++    fn set_start_position(&mut self, _milliseconds: u64) {}
+     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared;
+     fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement;
+     fn more_menu(&self) -> Vec<MoreItem> {
+diff --git a/crates/rf-app/src/look/viewers/video.rs b/crates/rf-app/src/look/viewers/video.rs
+index 0ec141b..6f1a9d5 100644
+--- a/crates/rf-app/src/look/viewers/video.rs
++++ b/crates/rf-app/src/look/viewers/video.rs
+@@ -82,6 +82,7 @@ pub struct VideoViewer {
+     view: Option<Entity<MediaView>>,
+     /// The file opened off the UI thread (a network drive), see `Viewer::loader`.
+     opened: Option<Opened>,
++    start_ms: Option<u64>,
+ }
+ 
+ /// The window a video asks for: its picture (pixel aspect applied) with the title bar above and
+@@ -201,11 +202,15 @@ impl Viewer for VideoViewer {
+     fn take_loaded(&mut self, loaded: crate::look::viewer::Loaded) {
+         self.opened = loaded.downcast::<Opened>().ok().map(|o| *o);
+     }
++    fn set_start_position(&mut self, milliseconds: u64) {
++        self.start_ms = Some(milliseconds);
++    }
+     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
+         // yalnız dizin okunur (hızlı); ilk karenin çözülebildiği arka planda denenir (MediaView::new)
+         let Opened(kind, prepared) = self.opened.take().unwrap_or_else(|| open_media(&f.path));
+         let path = f.path.clone();
+-        self.view = Some(cx.new(|cx| MediaView::new(path, kind, cx)));
++        let start_ms = self.start_ms.take();
++        self.view = Some(cx.new(|cx| MediaView::new(path, kind, start_ms, cx)));
+         prepared
+     }
+     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
+@@ -352,6 +357,7 @@ pub struct MediaView {
+     scrub_resume: bool,
+     /// The last jump's target and time: the bar stays there until the player reports it.
+     seek_hold: Option<(f64, Instant)>,
++    start_ms: Option<u64>,
+     /// How long Media Foundation gets to open the file before it counts as unsupported.
+     mf_wait: Duration,
+     _hide: Option<Task<()>>,
+@@ -359,7 +365,7 @@ pub struct MediaView {
+ }
+ 
+ impl MediaView {
+-    fn new(path: PathBuf, kind: Kind, cx: &mut Context<Self>) -> Self {
++    fn new(path: PathBuf, kind: Kind, start_ms: Option<u64>, cx: &mut Context<Self>) -> Self {
+         let s = cx.global::<LookSettings>();
+         let (volume, looping) = (s.look_volume.clamp(0.0, 1.0), s.look_loop);
+         let mut v = Self {
+@@ -402,6 +408,7 @@ impl MediaView {
+             scrub_sent: None,
+             scrub_resume: false,
+             seek_hold: None,
++            start_ms,
+             // a network drive needs longer than a local disk to hand over the file's header
+             mf_wait: if rf_win::drives::slow_to_read(&path) { Duration::from_secs(20) } else { Duration::from_secs(2) },
+             _hide: None,
+@@ -445,6 +452,9 @@ impl MediaView {
+                 let mut p = Player::new(media, sink());
+                 p.set_volume(volume);
+                 p.set_loop(looping);
++                if let Some(ms) = self.start_ms.take() {
++                    p.seek((ms as f64 / 1000.0).min(p.state().duration));
++                }
+                 p.play();
+                 self.player = Some(p);
+                 self.tick(cx);
+@@ -526,6 +536,7 @@ impl MediaView {
+                     }
+                 }
+                 v.rd_state = Some(st);
++                v.seek_start_if_ready();
+                 for e in events {
+                     match e {
+                         // the popup swallows the pointer, so what the viewer's own root does for the
+@@ -718,6 +729,7 @@ impl MediaView {
+             let st = rx.await.ok().flatten();
+             let gone = this.update(cx, |v, cx| {
+                 v.mf_state = st;
++                v.seek_start_if_ready();
+                 // Media Foundation de açamadıysa (süre gelmedi): oynatıcı kapanır, açıklama gösterilir
+                 if v.failed.is_none() && v.opened_at.elapsed() > v.mf_wait && st.is_none_or(|s| s.duration <= 0.0) {
+                     v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
+@@ -820,6 +832,15 @@ impl MediaView {
+         cx.notify();
+     }
+ 
++    fn seek_start_if_ready(&mut self) {
++        let Some(ms) = self.start_ms else { return };
++        let (_, _, duration) = self.play_state();
++        if duration > 0.0 {
++            self.start_ms = None;
++            self.seek_fraction(ms as f64 / (1000.0 * duration));
++        }
++    }
++
+     fn seek_fraction(&mut self, f: f64) {
+         let f = f.clamp(0.0, 1.0);
+         self.seek_hold = Some((f, Instant::now()));
+diff --git a/crates/rf-app/src/look/window.rs b/crates/rf-app/src/look/window.rs
+index 323b4f2..76d2c1b 100644
+--- a/crates/rf-app/src/look/window.rs
++++ b/crates/rf-app/src/look/window.rs
+@@ -333,6 +333,10 @@ impl LookWindow {
+     /// thread: reading a video's index or a PDF there can take seconds, and the window has to
+     /// keep answering meanwhile. It says it is opening until the viewer is ready.
+     pub(crate) fn load_in_background(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
++        self.load_in_background_at(resize, None, window, cx);
++    }
++
++    pub(crate) fn load_in_background_at(&mut self, resize: bool, start_ms: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+         self.viewer.cleanup();
+         self.viewer = Box::new(Opening);
+         self.busy = true;
+@@ -349,6 +353,9 @@ impl LookWindow {
+                     return;
+                 }
+                 this.busy = false;
++                if let Some(ms) = start_ms {
++                    viewer.set_start_position(ms);
++                }
+                 let prepared = viewer.prepare(&probe, cx);
+                 this.viewer = viewer;
+                 this.apply(prepared, resize, window, cx);
+diff --git a/crates/rf-app/src/main.rs b/crates/rf-app/src/main.rs
+index cbeb2f0..8f83e33 100644
+--- a/crates/rf-app/src/main.rs
++++ b/crates/rf-app/src/main.rs
+@@ -1,4 +1,4 @@
+-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
++#![cfg_attr(windows, windows_subsystem = "windows")]
+ 
+ fn main() {
+     rf_app::main();
+diff --git a/crates/rf-app/src/quick_search.rs b/crates/rf-app/src/quick_search.rs
+index b1fb62a..3ef2a43 100644
+--- a/crates/rf-app/src/quick_search.rs
++++ b/crates/rf-app/src/quick_search.rs
+@@ -812,6 +812,7 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
+ pub enum Target {
+     App { id: String, name: String },
+     Path { path: PathBuf, dir: bool },
++    Moment { path: PathBuf, start_ms: u64 },
+     Url { url: String },
+     Web { query: String },
+     /// A page of Windows' Settings, a setting on one, or a Control Panel task or tool (`settings_rows.rs`): how it is opened, as
+@@ -828,7 +829,7 @@ impl Target {
+     pub(crate) fn key(&self) -> String {
+         match self {
+             Target::App { id, .. } => format!("app:{id}"),
+-            Target::Path { path, .. } => format!("path:{}", path.to_string_lossy().to_lowercase()),
++            Target::Path { path, .. } | Target::Moment { path, .. } => format!("path:{}", path.to_string_lossy().to_lowercase()),
+             Target::Url { url } => format!("url:{url}"),
+             Target::Web { query } => format!("web:{query}"),
+             Target::Setting { launch, name } => format!("setting:{launch}:{}", name.to_lowercase()),
+@@ -1028,7 +1029,7 @@ pub(crate) fn recent() -> Vec<Item> {
+     // a file deleted since is left out, and so is an app that is no longer installed (the usage memory kept FL Studio 2025 after it was replaced by 2026)
+     let installed = apps();
+     v.into_iter()
+-        .filter(|u| !matches!(&u.target, Target::Path { path, .. } if !path.exists()))
++        .filter(|u| !matches!(&u.target, Target::Path { path, .. } | Target::Moment { path, .. } if !path.exists()))
+         .filter(|u| match &u.target {
+             Target::App { id, .. } => still_installed(id, &installed),
+             _ => true,
+@@ -1208,6 +1209,63 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
+     FilesFound { items: f, index_building, index_off }
+ }
+ 
++pub(crate) fn moment_detail(path: &std::path::Path, start_ms: u64) -> String {
++    let s = start_ms / 1000;
++    let at = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) };
++    format!("{at} · {}", path.parent().map(|p| p.display().to_string()).unwrap_or_default())
++}
++
++pub(crate) fn fieldglass_items(query: &str, cancelled: impl Fn() -> bool) -> Vec<Item> {
++    if !crate::fieldglass_search::enabled(query) || direct_web_url(query).is_some() || crate::calc::answer(query).is_some() {
++        return Vec::new();
++    }
++    let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
++    let include_hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
++    let mut items = Vec::new();
++    crate::fieldglass_search::search(std::path::Path::new(""), query, cancelled, |hits| {
++        let remaining = limit.saturating_sub(items.len());
++        items.extend(hits.into_iter().filter_map(|h| {
++            let metadata = std::fs::metadata(&h.path).ok()?;
++            if !metadata.is_file() { return None; }
++            #[cfg(windows)]
++            {
++                use std::os::windows::fs::MetadataExt;
++                if !include_hidden && metadata.file_attributes() & 2 != 0 { return None; }
++            }
++            #[cfg(not(windows))]
++            let _ = include_hidden;
++            let title = file_name(&h.path);
++            let detail = match h.start_ms {
++                Some(ms) => moment_detail(&h.path, ms),
++                None if h.location.is_empty() => h.reason,
++                None => format!("{} · {}", h.reason, h.location),
++            };
++            let target = match h.start_ms {
++                Some(start_ms) => Target::Moment { path: h.path, start_ms },
++                None => Target::Path { path: h.path, dir: false },
++            };
++            Some(Item { title, detail, target, section: Section::Files, score: 500 })
++        }).take(remaining));
++    });
++    items
++}
++
++pub(crate) fn merge_fieldglass(items: &mut Vec<Item>, semantic: Vec<Item>) {
++    let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
++    let mut file_count = items.iter().filter(|item| item.section == Section::Files).count();
++    for hit in semantic {
++        let key = hit.target.key();
++        if let Some(prior) = items.iter_mut().find(|i| i.target.key() == key) {
++            if matches!(hit.target, Target::Moment { .. }) { prior.target = hit.target; }
++            prior.detail = hit.detail;
++        } else if file_count < limit {
++            let at = items.iter().position(|item| item.section > Section::Files).unwrap_or(items.len());
++            items.insert(at, hit);
++            file_count += 1;
++        }
++    }
++}
++
+ /// What was opened before (for the candidates it adds) and what use lifts an item by for this query: how often it is opened
+ /// ([`boost`]) and whether it was chosen for these letters ([`pick_points`]).
+ fn lifts(query: &str) -> (HashMap<String, Use>, impl Fn(&Target) -> i32) {
+@@ -1385,6 +1443,10 @@ pub struct QuickSearch {
+     glass: Option<crate::glass_watch::PopupGlass>,
+     _glass_watch: Option<Task<()>>,
+     _search: Option<Task<()>>,
++    _semantic: Option<Task<()>>,
++    semantic_pending: bool,
++    semantic_items: Vec<Item>,
++    semantic_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+     _subs: Vec<Subscription>,
+ }
+ 
+@@ -1461,6 +1523,10 @@ impl QuickSearch {
+             glass,
+             _glass_watch: glass_watch,
+             _search: None,
++            _semantic: None,
++            semantic_pending: false,
++            semantic_items: Vec::new(),
++            semantic_cancel: Default::default(),
+             _subs: subs,
+         };
+         this.run_search(cx);
+@@ -1471,8 +1537,43 @@ impl QuickSearch {
+         self.generation += 1;
+         let generation = self.generation;
+         let query = self.input.read(cx).value().to_string();
++        self.semantic_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
++        self.semantic_cancel = Default::default();
++        self.semantic_items.clear();
+         let s = cx.global::<Settings>();
+         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
++        self.semantic_pending = crate::fieldglass_search::enabled(&query);
++        if self.semantic_pending {
++            let cancel = self.semantic_cancel.clone();
++            let query = query.clone();
++            self._semantic = Some(cx.spawn(async move |this, cx| {
++                cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
++                let hits = cx.background_executor().spawn(async move {
++                    fieldglass_items(&query, || cancel.load(std::sync::atomic::Ordering::Relaxed))
++                }).await;
++                let _ = this.update(cx, |this, cx| {
++                    if this.generation != generation {
++                        return;
++                    }
++                    this.semantic_pending = false;
++                    if this.items_generation == generation {
++                        let key = this.items.get(this.selected)
++                            .filter(|item| this.selected != 0 || !matches!(item.target, Target::Web { .. }))
++                            .map(|item| item.target.key());
++                        merge_fieldglass(&mut this.items, hits);
++                        if let Some(key) = key {
++                            this.selected = this.items.iter().position(|item| item.target.key() == key).unwrap_or(0);
++                        }
++                        cx.notify();
++                        if let Some(how) = this.pending.take() {
++                            this.activate(how, cx);
++                        }
++                    } else {
++                        this.semantic_items = hits;
++                    }
++                });
++            }));
++        }
+         let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
+         self._search = Some(cx.spawn(async move |this, cx| {
+             let found = work.await;
+@@ -1481,6 +1582,7 @@ impl QuickSearch {
+                     return;
+                 }
+                 this.items = found.items;
++                merge_fieldglass(&mut this.items, std::mem::take(&mut this.semantic_items));
+                 this.index_building = found.index_building;
+                 this.index_off = found.index_off;
+                 this.items_generation = generation;
+@@ -1517,6 +1619,10 @@ impl QuickSearch {
+             self.pending = Some(how);
+             return;
+         }
++        if self.semantic_pending && self.items.get(self.selected).is_none_or(|item| matches!(item.target, Target::Web { .. })) {
++            self.pending = Some(how);
++            return;
++        }
+         let Some(item) = self.items.get(self.selected).cloned() else { return };
+         let engine = cx.global::<Settings>().web_search;
+         match (&item.target, how) {
+@@ -1531,7 +1637,7 @@ impl QuickSearch {
+                     }
+                 });
+             }
+-            (Target::Path { path, .. }, How::ShowInFolder) => {
++            (Target::Path { path, .. } | Target::Moment { path, .. }, How::ShowInFolder) => {
+                 let msg = format!("{}{}", crate::workspace::SELECT_HERE_PREFIX, path.display());
+                 cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+             }
+@@ -1539,6 +1645,10 @@ impl QuickSearch {
+                 rf_win::look::win::allow_any_foreground();
+                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
+             }
++            (Target::Moment { path, start_ms }, _) => {
++                rf_win::look::win::allow_any_foreground();
++                crate::look::ipc::send(crate::look::ipc::Msg::ShowAt(path.clone(), *start_ms), true);
++            }
+             (Target::Path { path, dir: true }, How::Open) => {
+                 // a folder opens in rustyfiles
+                 let msg = path.display().to_string();
+@@ -1683,7 +1793,7 @@ fn stays_open(me: isize, front: isize) -> bool {
+ fn drag_path(target: &Target) -> Option<PathBuf> {
+     match target {
+         // `rf_win::dnd::data_object` requires a parent folder, so drive roots (e.g. `C:\`) cannot be dragged as items.
+-        Target::Path { path, .. } if path.parent().is_some() => Some(path.clone()),
++        Target::Path { path, .. } | Target::Moment { path, .. } if path.parent().is_some() => Some(path.clone()),
+         _ => None,
+     }
+ }
+@@ -1750,12 +1860,13 @@ impl QuickSearch {
+                 let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                 self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
+             }
++            Target::Moment { .. } => None,
+             _ => None,
+         };
+         let fallback = match &item.target {
+             Target::App { .. } => L::AppWindow,
+             Target::Path { dir: true, .. } => L::Folder,
+-            Target::Path { .. } => L::File,
++            Target::Path { .. } | Target::Moment { .. } => L::File,
+             Target::Url { .. } => L::Globe,
+             Target::Web { .. } => L::Search,
+             Target::Setting { .. } => L::Settings,
+@@ -1852,7 +1963,7 @@ impl Render for QuickSearch {
+             };
+             let hint = if sel {
+                 match &item.target {
+-                    Target::Path { .. } => t!("Ctrl+Enter: klasörde göster"),
++                    Target::Path { .. } | Target::Moment { .. } => t!("Ctrl+Enter: klasörde göster"),
+                     _ => "Enter",
+                 }
+             } else {
+diff --git a/crates/rf-app/src/search_pipe.rs b/crates/rf-app/src/search_pipe.rs
+index a83b1b4..8a08d85 100644
+--- a/crates/rf-app/src/search_pipe.rs
++++ b/crates/rf-app/src/search_pipe.rs
+@@ -53,6 +53,7 @@ pub struct Hit {
+     pub score: i32,
+     pub dir: bool,
+     pub path: PathBuf,
++    pub start_ms: Option<u64>,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -125,7 +126,8 @@ pub fn encode_reply(r: &Reply) -> String {
+         if path.chars().count() > MAX_PATH_CHARS {
+             continue;
+         }
+-        let entry = format!("\t{}\t{}\t{}", h.score, if h.dir { 'd' } else { 'f' }, escape(&path));
++        let kind = h.start_ms.map_or_else(|| if h.dir { "d".into() } else { "f".into() }, |ms| format!("m{ms}"));
++        let entry = format!("\t{}\t{}\t{}", h.score, kind, escape(&path));
+         if hits.len() + entry.len() > budget {
+             // Keep the highest-ranked hits that fit in one reply.
+             break;
+@@ -155,13 +157,13 @@ pub fn decode_reply(msg: &str) -> Option<Reply> {
+     let mut hits = Vec::with_capacity(n.min(64));
+     for _ in 0..n {
+         let score = f.next()?.parse().ok()?;
+-        let dir = match f.next()? {
+-            "d" => true,
+-            "f" => false,
+-            _ => return None,
++        let (dir, start_ms) = match f.next()? {
++            "d" => (true,None),
++            "f" => (false,None),
++            kind => (false,Some(kind.strip_prefix('m')?.parse().ok()?)),
+         };
+         let path = PathBuf::from(unescape(f.next()?)?);
+-        hits.push(Hit { score, dir, path });
++        hits.push(Hit { score, dir, path, start_ms });
+     }
+     // anything left over is a message from a newer version: ignored, not an error
+     Some(Reply { id, index, hits })
+@@ -320,17 +322,22 @@ pub fn handle_request(msg: &str, index_on: bool) -> bool {
+             } else {
+                 Index::Ready
+             };
+-            let hits = found
+-                .items
+-                .into_iter()
+-                .filter_map(|i| match i.target {
+-                    crate::quick_search::Target::Path { path, dir } => Some(Hit { score: i.score, dir, path }),
+-                    _ => None,
+-                })
+-                .collect();
+-            let line = encode_reply(&Reply { id: req.id, index, hits });
++            let to_hit = |i: &crate::quick_search::Item| match &i.target {
++                crate::quick_search::Target::Path { path, dir } => Some(Hit { score: i.score, dir: *dir, path: path.clone(), start_ms: None }),
++                crate::quick_search::Target::Moment { path, start_ms } => Some(Hit { score: i.score, dir: false, path: path.clone(), start_ms: Some(*start_ms) }),
++                _ => None,
++            };
++            let mut items = found.items;
++            let line = encode_reply(&Reply { id: req.id, index, hits: items.iter().filter_map(to_hit).collect() });
+             if !rf_win::single_instance::send_to(crate::dock::control::APP, &line) {
+                 log::debug!("dock search: the dock is gone, the answer for {} is dropped", req.id);
++                return;
++            }
++            let semantic = crate::quick_search::fieldglass_items(&req.query, || overtaken(req.id));
++            if !semantic.is_empty() && !overtaken(req.id) {
++                crate::quick_search::merge_fieldglass(&mut items, semantic);
++                let line = encode_reply(&Reply { id: req.id, index, hits: items.iter().filter_map(to_hit).collect() });
++                let _ = rf_win::single_instance::send_to(crate::dock::control::APP, &line);
+             }
+         })
+         .ok();
+@@ -369,9 +376,10 @@ mod tests {
+     #[test]
+     fn a_reply_survives_the_wire_with_every_state_and_odd_paths() {
+         let hits = vec![
+-            Hit { score: 812, dir: false, path: PathBuf::from(r"C:\Users\Özgür\Belgeler\rapor 2026.docx") },
+-            Hit { score: -3, dir: true, path: PathBuf::from(r"D:\Proje\Çalışma Klasörü") },
+-            Hit { score: 5, dir: false, path: PathBuf::from("C:\\tab\there\\and\\back\\slash") },
++            Hit { score: 900, dir: false, start_ms: Some(6000), path: PathBuf::from(r"C:\media\reel.mp4") },
++            Hit { score: 812, dir: false, start_ms: None, path: PathBuf::from(r"C:\Users\Özgür\Belgeler\rapor 2026.docx") },
++            Hit { score: -3, dir: true, start_ms: None, path: PathBuf::from(r"D:\Proje\Çalışma Klasörü") },
++            Hit { score: 5, dir: false, start_ms: None, path: PathBuf::from("C:\\tab\there\\and\\back\\slash") },
+         ];
+         for index in [Index::Ready, Index::Building, Index::Off] {
+             let r = Reply { id: 42, index, hits: hits.clone() };
+@@ -407,12 +415,12 @@ mod tests {
+     #[test]
+     fn a_path_too_long_for_the_pipe_is_left_out_not_sent() {
+         let long = format!("C:\\{}", "x".repeat(MAX_PATH_CHARS + 10));
+-        let r = Reply { id: 1, index: Index::Ready, hits: vec![Hit { score: 1, dir: false, path: long.into() }, Hit { score: 2, dir: false, path: "C:\\ok".into() }] };
++        let r = Reply { id: 1, index: Index::Ready, hits: vec![Hit { score: 1, dir: false, start_ms: None, path: long.into() }, Hit { score: 2, dir: false, start_ms: None, path: "C:\\ok".into() }] };
+         let back = decode_reply(&encode_reply(&r)).unwrap();
+         assert_eq!(back.hits.len(), 1);
+         assert_eq!(back.hits[0].path, PathBuf::from("C:\\ok"));
+         // seven full-size hits stay far below the 64 KB the pipe reader takes
+-        let seven = Reply { id: 1, index: Index::Ready, hits: (0..7).map(|i| Hit { score: i, dir: false, path: format!("C:\\{}", "ç".repeat(MAX_PATH_CHARS - 10)).into() }).collect() };
++        let seven = Reply { id: 1, index: Index::Ready, hits: (0..7).map(|i| Hit { score: i, dir: false, start_ms: None, path: format!("C:\\{}", "ç".repeat(MAX_PATH_CHARS - 10)).into() }).collect() };
+         assert!(encode_reply(&seven).len() < 64 * 1024);
+     }
+ 
+@@ -421,7 +429,7 @@ mod tests {
+         let mut reply = Reply {
+             id: u64::MAX,
+             index: Index::Building,
+-            hits: (0..60).rev().map(|score| Hit { score, dir: false, path: format!("C:\\files\\item-{score}").into() }).collect(),
++            hits: (0..60).rev().map(|score| Hit { score, dir: false, start_ms: None, path: format!("C:\\files\\item-{score}").into() }).collect(),
+         };
+         assert_eq!(decode_reply(&encode_reply(&reply)), Some(reply.clone()));
+ 
+@@ -506,7 +514,7 @@ mod tests {
+         }
+         let got = main_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+         assert_eq!(decode_request(&got), Some(r));
+-        let reply = Reply { id: 9, index: Index::Ready, hits: vec![Hit { score: 700, dir: true, path: r"C:\Çalışma".into() }] };
++        let reply = Reply { id: 9, index: Index::Ready, hits: vec![Hit { score: 700, dir: true, start_ms: None, path: r"C:\Çalışma".into() }] };
+         while !rf_win::single_instance::send_to(&dock_app, &encode_reply(&reply)) {
+             assert!(t.elapsed().as_secs() < 5, "the dock pipe never came up");
+             std::thread::sleep(std::time::Duration::from_millis(5));
+diff --git a/crates/rf-app/src/settings_view.rs b/crates/rf-app/src/settings_view.rs
+index 48fe93a..3d7d5ec 100644
+--- a/crates/rf-app/src/settings_view.rs
++++ b/crates/rf-app/src/settings_view.rs
+@@ -1793,7 +1793,8 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
+             Some(t!("Kısayol ilk çıkarılabilir USB sürücüsünü zorla durdurur; durdurulmuş bir sürücü varsa onu yeniden bağlar. Zorla durdurma yönetici yardımcısını ister")),
+             sw("usb-stop-hotkey", p, s.usb_stop_hotkey, |s, v| s.usb_stop_hotkey = v),
+         ),
+-        card(p, L::Keyboard, t!("Kısayol"), Some(usb_keys_desc), usb_pill),
++        // Description and accessibility IDs use the title, which must differ from HyperSearch's shortcut.
++        card(p, L::Keyboard, t!("USB kısayolu"), Some(usb_keys_desc), usb_pill),
+     ]
+ }
+ 
+@@ -5038,6 +5039,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+         ),
+     ));
+     part_at(v.len(), Sub::FileSearch);
++    v.extend(crate::fieldglass_settings::cards(p, cx));
+     v.push(card(
+         p,
+         L::Search,
+diff --git a/crates/rf-app/src/workspace.rs b/crates/rf-app/src/workspace.rs
+index f281a6c..d6fb56b 100644
+--- a/crates/rf-app/src/workspace.rs
++++ b/crates/rf-app/src/workspace.rs
+@@ -796,6 +796,8 @@ pub struct Workspace {
+     editing_address: bool,
+     /// Location shown when inline address editing started, so any navigation away refreshes the bar.
+     address_edit_loc: Option<Location>,
++    address_preview: Option<(Entity<FolderView>, rf_core::History)>,
++    address_apps: Vec<rf_win::apps::App>,
+     /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
+     search_mode: bool,
+     /// The search runs over every indexed drive (issue 736) instead of the tab's folder: the
+@@ -2337,7 +2339,7 @@ impl Workspace {
+             cx.notify()
+         })
+         .detach();
+-        let address = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Yol girin")));
++        let address = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Yol girin veya her yerde arayın")));
+         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ada ya da *.pdf gibi bir kalıba göre arayın; Enter alt klasörlere de bakar")));
+         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
+ 
+@@ -2389,6 +2391,16 @@ impl Workspace {
+                     Some(p) => p.to_string_lossy().into_owned(),
+                     None => input.read(cx).value().to_string(),
+                 };
++                if !from_completion && this.picker().is_none() && address_query(&text) {
++                    let q = text.trim().to_owned();
++                    this.preview_address_query(q.clone(), cx);
++                    crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
++                    this.finish_address_edit();
++                    this.focus_active(window, cx);
++                    cx.notify();
++                    return;
++                }
++                this.cancel_address_preview(cx);
+                 this.finish_address_edit();
+                 if text.trim().to_lowercase().starts_with("shell:") {
+                     // resolve in the background (shell namespace), then navigate
+@@ -2417,7 +2429,12 @@ impl Workspace {
+                 this.addr_sel = None;
+                 if this.editing_address {
+                     let text = input.read(cx).value().to_string();
+-                    this.update_suggestions(text, cx);
++                    if this.picker().is_none() && address_query(&text) {
++                        this.queue_address_query(text.trim().to_owned(), cx);
++                    } else {
++                        this.cancel_address_preview(cx);
++                        this.update_suggestions(text, cx);
++                    }
+                 }
+             }
+             _ => {}
+@@ -2606,6 +2623,8 @@ impl Workspace {
+             address,
+             editing_address: false,
+             address_edit_loc: None,
++            address_preview: None,
++            address_apps: Vec::new(),
+             search_mode: false,
+             search_everywhere: false,
+             frame_dark: None,
+@@ -4866,7 +4885,68 @@ impl Workspace {
+         self.active_tab().clone().update(cx, f);
+     }
+ 
++    fn queue_address_query(&mut self, q: String, cx: &mut Context<Self>) {
++        self.clear_suggestions();
++        let tab = self.active_tab().clone();
++        let timer = cx.background_executor().timer(std::time::Duration::from_millis(180));
++        self._addr_task = Some(cx.spawn(async move |this, cx| {
++            timer.await;
++            let started = this.update(cx, |ws, cx| {
++                if ws.tabs.is_empty() || ws.active_tab() != &tab || !ws.editing_address
++                    || ws.address.read(cx).value().trim() != q
++                    || ws.address_edit_loc.as_ref() != Some(tab.read(cx).location()) {
++                    return false;
++                }
++                ws.preview_address_query(q.clone(), cx);
++                true
++            });
++            if !matches!(started, Ok(true)) { return; }
++            let apps = cx.background_spawn(async move {
++                let folded = crate::quick_search::fold(&q);
++                let list = crate::quick_search::apps();
++                let mut matches = list.iter().filter_map(|app| {
++                    crate::quick_search::score_with(&app.name, &folded, true).map(|score| (score, app))
++                }).collect::<Vec<_>>();
++                matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
++                matches.into_iter().take(2).map(|(_, app)| app.clone()).collect::<Vec<_>>()
++            }).await;
++            let _ = this.update(cx, |ws, cx| {
++                ws.address_apps = apps;
++                cx.notify();
++            });
++        }));
++        cx.notify();
++    }
++
++    fn preview_address_query(&mut self, query: String, cx: &mut Context<Self>) {
++        let tab = self.active_tab().clone();
++        let to = Location::Search { root: PathBuf::new(), query };
++        if tab.read(cx).location() == &to { return; }
++        self.address_edit_loc = Some(to.clone());
++        if self.address_preview.is_none() {
++            self.address_preview = Some((tab.clone(), tab.read(cx).history.clone()));
++            tab.update(cx, |v, cx| v.navigate(to, cx));
++        } else {
++            tab.update(cx, |v, cx| v.replace_address_search(to, cx));
++        }
++        cx.notify();
++    }
++
++    fn cancel_address_preview(&mut self, cx: &mut Context<Self>) {
++        if let Some((tab, history)) = self.address_preview.take()
++            && self.address_edit_loc.as_ref() == Some(tab.read(cx).location())
++        {
++            self.address_edit_loc = Some(history.current().clone());
++            tab.update(cx, |v, cx| {
++                v.back(cx);
++                v.history = history;
++            });
++            cx.notify();
++        }
++    }
++
+     fn finish_address_edit(&mut self) {
++        self.address_preview = None;
+         self.editing_address = false;
+         self.address_edit_loc = None;
+         self.clear_suggestions();
+@@ -4883,6 +4963,7 @@ impl Workspace {
+     }
+ 
+     fn clear_suggestions(&mut self) {
++        self.address_apps.clear();
+         self.addr_suggest.clear();
+         self.addr_sel = None;
+         self._addr_task = None;
+@@ -4948,6 +5029,7 @@ impl Workspace {
+         if self.addr_suggest.is_empty() {
+             if ev.keystroke.key == "escape" {
+                 cx.stop_propagation();
++                self.cancel_address_preview(cx);
+                 self.finish_address_edit();
+                 self.focus_active(window, cx);
+                 cx.notify();
+@@ -6949,7 +7031,7 @@ impl Workspace {
+             self.render_breadcrumb(&loc, p, window, cx).into_any_element()
+         };
+         let focused = self.editing_address || searching;
+-        let chip = active_query.filter(|_| !searching).map(|q| {
++        let chip = active_query.filter(|_| !searching && !self.editing_address).map(|q| {
+             h_flex()
+                 .id("search-chip")
+                 .when(!chrome.compact, |d| d.flex_shrink_0())
+@@ -7061,6 +7143,24 @@ impl Workspace {
+             .when(searching && !chrome.compact, |d| d.child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
+             .child(div().flex_1().min_w_0().overflow_hidden().child(field))
+             .children(suggestions)
++            .children(self.address_apps.iter().take(if chrome.compact { 1 } else { 2 }).cloned().enumerate().map(|(i, app)| {
++                h_flex().id(("address-app", i)).gap_1().px_2().h(px(24.)).max_w(px(155.))
++                    .rounded(theme::RADIUS_SM).bg(p.selection).hover(|s| s.bg(p.hover)).cursor_pointer().text_xs()
++                    .child(Icon::new(L::AppWindow).size(px(13.)).text_color(p.accent))
++                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(app.name.clone()))
++                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++                    .on_click(cx.listener(move |this, _, window, cx| {
++                        cx.stop_propagation();
++                        this.cancel_address_preview(cx);
++                        this.finish_address_edit();
++                        this.focus_active(window, cx);
++                        let app = app.clone();
++                        cx.background_spawn(async move {
++                            if let Err(e) = rf_win::apps::launch(&app) { log::warn!("launch: {e}"); }
++                        }).detach();
++                        cx.notify();
++                    }))
++            }))
+             .children(chip)
+             .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
+             // (issue 736: while searching, the globe widens the scope to every indexed drive —
+@@ -7132,6 +7232,14 @@ impl Workspace {
+     }
+ 
+     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.cancel_address_preview(cx);
++        if self.picker().is_none() {
++            self.with_tab(cx, |v, cx| {
++                if let Some(n) = address_search_back(&v.history) {
++                    v.jump(true, n, cx);
++                }
++            });
++        }
+         self.search_mode = true;
+         self.search_hist_sel = None;
+         self.finish_address_edit();
+@@ -7155,7 +7263,11 @@ impl Workspace {
+                 // leave a recursive search result back to its folder
+                 // (a search started on Home has no folder: back to Home)
+                 if let Location::Search { root, .. } = v.location().clone() {
+-                    v.navigate(if root.as_os_str().is_empty() { Location::Home } else { Location::Path(root) }, cx);
++                    if let Some(n) = address_search_back(&v.history) {
++                        v.jump(true, n, cx);
++                    } else {
++                        v.navigate(if root.as_os_str().is_empty() { Location::Home } else { Location::Path(root) }, cx);
++                    }
+                 }
+             });
+         }
+@@ -13179,8 +13291,41 @@ fn address_edit_stale(editing_address: bool, edit_loc: Option<&Location>, curren
+     editing_address && edit_loc.is_some_and(|loc| loc != current_loc)
+ }
+ 
++fn address_query(text: &str) -> bool {
++    let t = text.trim().trim_matches('"');
++    let lower = t.to_ascii_lowercase();
++    !t.is_empty() && !t.contains(['\\', '/']) && !t.starts_with(['%', '~', crate::aliases::PREFIX])
++        && !matches!(lower.as_str(), "." | ".." | "home" | "ana sayfa")
++        && !(t.as_bytes().get(1) == Some(&b':') && t.as_bytes()[0].is_ascii_alphabetic())
++        && !lower.starts_with("shell:") && !t.starts_with(SHELL_PREFIX)
++        && Location::from_shell_name(t).is_none()
++}
++
++fn address_search_back(history: &rf_core::History) -> Option<usize> {
++    let global = |loc: &Location| matches!(loc, Location::Search { root, .. } if root.as_os_str().is_empty());
++    if !global(history.current()) { return None; }
++    history.back_entries().position(|loc| !global(loc)).map(|n| n + 1)
++}
++
+ #[cfg(test)]
+ mod address_edit_tests {
++    #[test]
++    fn address_scope_and_navigation() {
++        for text in [r"c:", r"C:\Dev", r"\\host\share", "D:/Temp", "../x", ".", "..", "~", "%TEMP%", "@work", "shell:Desktop", "Home", " "] {
++            assert!(!super::address_query(text), "{text}");
++        }
++        for text in ["rabbit", "a cup of coffee", "reel.mp4", "*.pdf", "kind:video"] {
++            assert!(super::address_query(text), "{text}");
++        }
++        let mut h = rf_core::History::new(Location::Path(PathBuf::from(r"C:\Dev")));
++        for q in ["rain", "snow"] {
++            h.navigate(Location::Search { root: PathBuf::new(), query: q.into() });
++        }
++        assert_eq!(super::address_search_back(&h), Some(2));
++        h.back_n(2);
++        assert_eq!(super::address_search_back(&h), None);
++    }
++
+     use super::address_edit_stale;
+     use rf_core::Location;
+     use std::path::PathBuf;

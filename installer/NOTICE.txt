@@ -1,0 +1,15 @@
+Fieldglass 0.3.0-beta.1 | Windows x64 | Private evaluation build
+
+This independent build contains a modified RustyFiles host and DirectLook. Fieldglass runs locally. Search results may include cached information from unavailable locations. Use Settings to remove a folder before disconnecting if you do not want to retain its index. Uninstall removes application files and models. It retains the local index and preferences under %LOCALAPPDATA%\FieldglassBeta.
+
+Component sources and notices
+Fieldglass and RustyFiles (MIT) - see accompanying licenses
+https://github.com/gelenmedya/rustyfiles/tree/566067d971a7ee589d3fae86cdcf4a7529928d99
+EmbeddingGemma 2 GGUF (Apache 2.0) - https://huggingface.co/ggml-org/embeddinggemma-2-GGUF
+llama.cpp b13435 (MIT) - https://github.com/ggml-org/llama.cpp/tree/b13435
+FFmpeg - https://www.gyan.dev/ffmpeg/builds/ and https://ffmpeg.org/
+Poppler - https://github.com/oschwartz10612/poppler-windows and https://poppler.freedesktop.org/
+Tesseract and trained data - https://github.com/tesseract-ocr/tesseract
+Microsoft Visual C++ runtime - Microsoft Corporation
+
+Internal evaluation only. Review all third-party notices and corresponding source packages before distribution.

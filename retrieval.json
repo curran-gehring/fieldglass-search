@@ -1,0 +1,74 @@
+{
+  "documents": [
+    "The packaging designer sent print-ready layouts for the new feed sacks.",
+    "Maintenance minutes: the transfer pump ran hot after the cooling fan failed.",
+    "The tenant signed a two-year extension of the warehouse rental agreement.",
+    "A mug of espresso tipped over onto the keyboard.",
+    "Dispatch report: snow closed the highway so orders arrived a day behind schedule.",
+    "A duplicate for the front entrance is kept in the top drawer of reception.",
+    "Feeding guide for domestic bunnies: provide hay, fresh greens and water.",
+    "Mira signed off on the revised brand mark for the label.",
+    "Amount due for removal of damaged shingles and installation of new roofing.",
+    "The corrugated box dimensions and printed graphics need to change before dispatch.",
+    "The photographer licensed the images for use in the printed catalog.",
+    "Notice: a batch of canine kibble has been withdrawn from sale due to contamination.",
+    "The art museum has a bag check desk and a gift shop.",
+    "Packing instructions: double bag all returned items.",
+    "Meeting agenda: delivery driver performance reviews.",
+    "Shipping costs increased on the new product line.",
+    "A receipt for coffee beans and kitchen supplies.",
+    "The shelter takes in stray cats and dogs.",
+    "Pictures of the sunset over the roof of the building.",
+    "Stock level for blue and red replacement keyboards."
+  ],
+  "queries": [
+    {
+      "query": "bag art",
+      "expected_document_index": 0
+    },
+    {
+      "query": "which meeting discussed pump overheating",
+      "expected_document_index": 1
+    },
+    {
+      "query": "did we renew the lease",
+      "expected_document_index": 2
+    },
+    {
+      "query": "coffee spill",
+      "expected_document_index": 3
+    },
+    {
+      "query": "what caused late deliveries",
+      "expected_document_index": 4
+    },
+    {
+      "query": "where to find the spare key",
+      "expected_document_index": 5
+    },
+    {
+      "query": "rabbit nutrition",
+      "expected_document_index": 6
+    },
+    {
+      "query": "who approved the new logo",
+      "expected_document_index": 7
+    },
+    {
+      "query": "invoice for replacing the roof",
+      "expected_document_index": 8
+    },
+    {
+      "query": "redesign the shipping cartons",
+      "expected_document_index": 9
+    },
+    {
+      "query": "photo rights",
+      "expected_document_index": 10
+    },
+    {
+      "query": "dog food recall",
+      "expected_document_index": 11
+    }
+  ]
+}
