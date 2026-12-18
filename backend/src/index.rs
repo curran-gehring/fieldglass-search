@@ -877,6 +877,8 @@ impl Index {
             self.set_status(&format!("Indexed {completed} of {total} passages"))?;
         }
         let mut last_update = Instant::now();
+        let before = completed;
+        let mut failures = 0usize;
         for id in ids {
             if closed.load(Ordering::Relaxed) {
                 break;
@@ -890,9 +892,14 @@ impl Index {
             else {
                 continue;
             };
-            let vector = match self.model.lock().unwrap().document(&body) {
+            let mut model = self.model.lock().unwrap();
+            let vector = match model.document(&body) {
                 Ok(v) => v,
                 Err(err) => {
+                    if model.startup_failed() {
+                        return Err(err);
+                    }
+                    failures += 1;
                     crate::append_log(
                         &self.profile,
                         &format!("Embedding skipped for passage {id}: {err:#}"),
@@ -900,6 +907,7 @@ impl Index {
                     continue;
                 }
             };
+            drop(model);
             db.execute(
                     "INSERT OR REPLACE INTO rust_text_vectors SELECT id,? FROM passages WHERE id=? AND body=?",
                     params![encode(&vector), id,body],
@@ -911,6 +919,9 @@ impl Index {
                 }
                 last_update = Instant::now();
             }
+        }
+        if completed == before && failures != 0 && !closed.load(Ordering::Relaxed) {
+            bail!("All {failures} attempted document embeddings failed");
         }
         Ok(())
     }
@@ -1258,6 +1269,30 @@ fn add_hit(best: &mut HashMap<String, (f32, Match)>, score: f32, hit: Match) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_model_start_keeps_durable_retry_and_lexical_match() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = tmp.path().join("profile");
+        let model = profile.join("gemma2");
+        fs::create_dir_all(model.join("runtime"))?;
+        for name in [
+            "embeddinggemma-2-Q8_0.gguf",
+            "mmproj-embeddinggemma-2-Q8_0.gguf",
+            "runtime/llama-server.exe",
+        ] {
+            fs::write(model.join(name), [])?;
+        }
+        let root = tmp.path().join("root");
+        fs::create_dir(&root)?;
+        fs::write(root.join("a.txt"), "rabbit")?;
+        let index = Index::open(profile)?;
+        let key = index.add_folder(&root)?;
+        crate::process_job(&index, &key, &AtomicBool::new(false))?;
+        assert!(index.connect()?.query_row("SELECT refresh=1 AND retry>unixepoch() AND job_issue IS NOT NULL FROM rust_coverage WHERE path=?", [&key],|r|r.get::<_,bool>(0))?);
+        assert_eq!(index.search("rabbit", &root)?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn scoped_scan_keeps_existing_passages() -> Result<()> {

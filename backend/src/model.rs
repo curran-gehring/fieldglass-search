@@ -91,6 +91,10 @@ impl Model {
         }
     }
 
+    pub fn startup_failed(&self) -> bool {
+        self.retry.is_some()
+    }
+
     pub fn available(&self) -> bool {
         [MODEL, PROJECTION, "runtime/llama-server.exe"]
             .iter()

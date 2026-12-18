@@ -104,7 +104,6 @@ fn run_job(index: &Index, directory: &Path, cancelled: &AtomicBool) -> Result<()
                 }
             }
         }
-        traversal?;
         if !cancelled.load(Ordering::Relaxed) {
             if let Err(error) = index.embed_text(&scope, cancelled) {
                 append_log(
@@ -114,6 +113,8 @@ fn run_job(index: &Index, directory: &Path, cancelled: &AtomicBool) -> Result<()
                 return Err(error);
             }
         }
+        // An unreadable subtree prevents pruning, not embedding the files we did read.
+        traversal?;
         let message = if cancelled.load(Ordering::Relaxed) {
             "Indexing paused".into()
         } else if errors > 0 {
