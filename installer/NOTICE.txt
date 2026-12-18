@@ -1,4 +1,6 @@
-Fieldglass 0.3.0-beta.1 | Windows x64 | Private evaluation build
+Fieldglass 0.3.0-beta.1 | Windows x64 | Public beta
+
+Setup downloads approximately 274 MiB from GitHub for FFmpeg, Poppler, Tesseract and temporary 7-Zip extraction tools. Every download is checked against a pinned SHA-256 hash. Internet access is required during setup. No developer tools are needed.
 
 This independent build contains a modified RustyFiles host and DirectLook. Fieldglass runs locally. Search results may include cached information from unavailable locations. Use Settings to remove a folder before disconnecting if you do not want to retain its index. Uninstall removes application files and models. It retains the local index and preferences under %LOCALAPPDATA%\FieldglassBeta.
 
@@ -11,5 +13,4 @@ FFmpeg - https://www.gyan.dev/ffmpeg/builds/ and https://ffmpeg.org/
 Poppler - https://github.com/oschwartz10612/poppler-windows and https://poppler.freedesktop.org/
 Tesseract and trained data - https://github.com/tesseract-ocr/tesseract
 Microsoft Visual C++ runtime - Microsoft Corporation
-
-Internal evaluation only. Review all third-party notices and corresponding source packages before distribution.
+7-Zip - https://github.com/ip7z/7zip/releases/tag/26.06

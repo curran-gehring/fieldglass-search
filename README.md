@@ -9,6 +9,10 @@ Fieldglass adds local content search to RustyFiles. Describe a photo, a scene, a
 - **Photos inside documents.** The index can identify embedded raster pictures in PDFs, Word documents, PowerPoint slides, and Excel sheets.
 - **Folder and filename matches.** Unquoted terms can match across a path. For example, `bag art` finds files inside `Bags Artwork`. Formats such as Illustrator, Photoshop, and InDesign are searchable by name and location. Fieldglass does not extract their native design contents.
 
+## Windows x64 installer
+
+[Download the beta](https://github.com/curran-gehring/fieldglass-search/releases/tag/v0.3.0-beta.1) or see the [installation guide](installer/README.md). Setup is unsigned and requires internet access to download verified decoder packages. No Rust toolchain is required for the installer.
+
 ## Windows x64 developer beta · 0.3.0-beta.1
 
 This independent search integration builds a patched copy of RustyFiles. Read the [build prerequisites](rustyfiles/README.md) and [beta test plan](BETA.md) first. From the extracted folder in PowerShell 7.2 or newer, run

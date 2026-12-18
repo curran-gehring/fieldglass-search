@@ -14,7 +14,8 @@ foreach ($file in 'directlook.exe','rustyfiles-shellguard.exe','rustyfiles.exe')
  Copy-Item -LiteralPath (Join-Path $HostBuild $file) -Destination "$Stage/bin"
 }
 Copy-Item -LiteralPath $Provider -Destination "$Stage/bin/fieldglass.exe"
-foreach ($file in 'bin/tools/ffmpeg/ffmpeg.exe','bin/tools/ffmpeg/ffprobe.exe','bin/tools/ocr/tesseract.exe','bin/tools/ocr/tessdata/eng.traineddata','bin/tools/poppler/bin/pdftotext.exe','bin/tools/poppler/bin/pdftoppm.exe','bin/tools/poppler/bin/pdfimages.exe','gemma2/runtime/llama-server.exe','gemma2/embeddinggemma-2-Q8_0.gguf','gemma2/mmproj-embeddinggemma-2-Q8_0.gguf'){
+if (Get-ChildItem "$Stage/bin/tools" -Recurse -File | Where-Object Name -ne 'eng.traineddata'){throw 'Use a fresh public stage without decoder binaries'}
+foreach ($file in 'bin/tools/ocr/tessdata/eng.traineddata','gemma2/runtime/llama-server.exe','gemma2/embeddinggemma-2-Q8_0.gguf','gemma2/mmproj-embeddinggemma-2-Q8_0.gguf'){
  if(!(Test-Path -LiteralPath (Join-Path $Stage $file) -PathType Leaf)){throw "Missing asset $file"}
 }
 $files=Get-ChildItem -LiteralPath $Stage -Recurse -Force

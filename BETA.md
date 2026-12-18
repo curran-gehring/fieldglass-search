@@ -1,6 +1,6 @@
 # Fieldglass 0.3.0-beta.1
 
-See the [offline installer guide](installer/README.md) for the private evaluation package and test scripts.
+See the [Windows installer guide](installer/README.md) for the public beta package and test scripts.
 
 This Windows x64 source preview is for developers testing a pinned RustyFiles integration. It does not include prebuilt binaries, model weights, an index, credentials or a signed installer. The app uses a debug host and an optimized provider. Search results depend on extraction coverage, sampling and ranking. Exact file names and codes avoid approximate expansion. Unreadable files may remain searchable only by path.
 

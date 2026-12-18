@@ -2,13 +2,12 @@
 param(
  [Parameter(Mandatory)][string]$Stage,
  [Parameter(Mandatory)][string]$Crt,
- [string]$ModelCache,
- [string]$Ocr = "$env:ProgramFiles\Tesseract-OCR"
+ [string]$ModelCache
 )
 $ErrorActionPreference='Stop'
 $Stage=[IO.Path]::GetFullPath($Stage)
 if(Test-Path -LiteralPath $Stage){throw 'Supply a new staging directory.'}
-foreach($sub in 'bin/tools/ffmpeg','bin/tools/poppler/bin','bin/tools/ocr/tessdata','gemma2','licenses'){
+foreach($sub in 'bin/tools/ocr/tessdata','gemma2','licenses'){
  New-Item -ItemType Directory -Path (Join-Path $Stage $sub) | Out-Null
 }
 $env:FIELDGLASS_BETA_PROFILE=$Stage
@@ -20,16 +19,10 @@ if ($ModelCache){
 & "$PSScriptRoot/../backend/setup-model.ps1"
 $runtime="$Stage/gemma2/runtime"
 Get-ChildItem -LiteralPath $runtime -File -Filter '*.exe' | Where-Object Name -ne 'llama-server.exe' | Remove-Item
-$ff=Split-Path (Get-Command ffmpeg.exe -CommandType Application | Select-Object -First 1).Source
-$pdf=Split-Path (Get-Command pdftotext.exe -CommandType Application | Select-Object -First 1).Source
-foreach($f in 'ffmpeg.exe','ffprobe.exe'){Copy-Item -LiteralPath "$ff/$f" -Destination "$Stage/bin/tools/ffmpeg"}
-Copy-Item -LiteralPath "$ff/../LICENSE" -Destination "$Stage/licenses/FFmpeg.txt"
-foreach($f in 'pdftotext.exe','pdfimages.exe','pdftoppm.exe'){Copy-Item -LiteralPath "$pdf/$f" -Destination "$Stage/bin/tools/poppler/bin"}
-Copy-Item "$pdf/*.dll" -Destination "$Stage/bin/tools/poppler/bin"
-Copy-Item -LiteralPath "$pdf/../../share" -Destination "$Stage/bin/tools/poppler/share" -Recurse
-Copy-Item "$Ocr/*.dll","$Ocr/tesseract.exe" -Destination "$Stage/bin/tools/ocr"
-Copy-Item "$Ocr/tessdata/eng.traineddata","$Ocr/tessdata/osd.traineddata" -Destination "$Stage/bin/tools/ocr/tessdata"
-foreach($dir in $runtime,"$Stage/bin/tools/poppler/bin","$Stage/bin/tools/ocr","$Stage/bin"){
+$eng="$Stage/bin/tools/ocr/tessdata/eng.traineddata"
+curl.exe --fail --silent --show-error --location --retry 2 https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata -o $eng
+if ($LASTEXITCODE -or (Get-FileHash $eng).Hash -ne '7D4322BD2A7749724879683FC3912CB542F19906C83BCC1A52132556427170B2'){throw 'Check OCR data'}
+foreach($dir in $runtime,"$Stage/bin"){
  Copy-Item "$Crt/*.dll" -Destination $dir
 }
 Copy-Item "$PSScriptRoot/../LICENSE","$PSScriptRoot/../rustyfiles/RustyFiles-LICENSE","$PSScriptRoot/NOTICE.txt" -Destination "$Stage/licenses"
